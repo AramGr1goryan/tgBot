@@ -196,6 +196,7 @@ def render_payment_receipt_card(
     webapp_url: Optional[str] = None,
     undone: bool = False,
     payment_date: Optional[str] = None,
+    transfer_source: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Build sleek HTML receipt card after a payment is recorded."""
     is_hy = (lang == "hy")
@@ -220,6 +221,11 @@ def render_payment_receipt_card(
         safe_date = html_lib.escape(str(payment_date))
         date_line = f"📅 Ամսաթիվ՝ <b>{safe_date}</b>\n" if is_hy else f"📅 Дата перевода: <b>{safe_date}</b>\n"
 
+    source_line = ""
+    if transfer_source:
+        safe_src = html_lib.escape(str(transfer_source))
+        source_line = f"🏦 Աղբյուր՝ <b>{safe_src}</b>\n" if is_hy else f"🏦 Откуда: <b>{safe_src}</b>\n"
+
     if is_hy:
         body = (
             "<blockquote>"
@@ -227,6 +233,7 @@ def render_payment_receipt_card(
             f"💰 Գումար՝ <b>{amt_str} AMD</b>\n"
             f"💳 Եղանակ՝ <b>{safe_method}</b>\n"
             f"{date_line}"
+            f"{source_line}"
             f"📍 Մասնաճյուղ՝ <b>{safe_loc}</b>\n"
             f"👩‍💼 Ադմին՝ <b>{safe_exec}</b>\n"
             f"📊 Կարգավիճակ՝ <b>{status_str}</b>"
@@ -239,6 +246,7 @@ def render_payment_receipt_card(
             f"💰 Сумма: <b>{amt_str} AMD</b>\n"
             f"💳 Способ: <b>{safe_method}</b>\n"
             f"{date_line}"
+            f"{source_line}"
             f"📍 Филиал: <b>{safe_loc}</b>\n"
             f"👩‍💼 Админ: <b>{safe_exec}</b>\n"
             f"📊 Статус: <b>{status_str}</b>"
@@ -455,6 +463,59 @@ def render_transfer_date_card(
             {"text": cancel_lbl, "callback_data": "kw_cancel", "style": "danger"},
         ],
     ]
+    return text, {"inline_keyboard": keyboard}
+
+
+def render_transfer_source_card(
+    customer_name: str,
+    amount: int,
+    payment_date: str,
+    sources: Sequence[str],
+    lang: str = "hy",
+) -> Tuple[str, Dict[str, Any]]:
+    """Build interactive card asking where the card transfer came from."""
+    is_hy = (lang == "hy")
+    safe_cust = html_lib.escape(str(customer_name))
+    safe_date = html_lib.escape(str(payment_date))
+    amt_str = _fmt_amd(amount)
+
+    if is_hy:
+        text = (
+            "🏦 <b>Որտեղի՞ց է կատարվել փոխանցումը</b>\n\n"
+            "<blockquote>"
+            f"👤 Աշակերտ՝ <b>{safe_cust}</b>\n"
+            f"💰 Գումար՝ <b>{amt_str} AMD</b>\n"
+            f"📅 Ամսաթիվ՝ <b>{safe_date}</b>"
+            "</blockquote>\n"
+            "Ընտրեք տարբերակներից մեկը կամ սեղմեք <b>«Այլ»</b>՝ ձեռքով գրելու համար:"
+        )
+        other_lbl = "✍️ Այլ (գրել ձեռքով)"
+        cancel_lbl = "❌ Չեղարկել"
+    else:
+        text = (
+            "🏦 <b>Откуда был перевод на карту?</b>\n\n"
+            "<blockquote>"
+            f"👤 Ученик: <b>{safe_cust}</b>\n"
+            f"💰 Сумма: <b>{amt_str} AMD</b>\n"
+            f"📅 Дата перевода: <b>{safe_date}</b>"
+            "</blockquote>\n"
+            "Выберите вариант ниже или нажмите <b>«Другое»</b>, чтобы ввести вручную:"
+        )
+        other_lbl = "✍️ Другое (ввести вручную)"
+        cancel_lbl = "❌ Отмена"
+
+    keyboard: List[List[Dict[str, Any]]] = []
+    row: List[Dict[str, Any]] = []
+    for idx, src in enumerate(sources):
+        row.append({"text": str(src), "callback_data": f"kw_tsrc:{idx}", "style": "primary"})
+        if len(row) == 2:
+            keyboard.append(row)
+            row = []
+    if row:
+        keyboard.append(row)
+    keyboard.append([{"text": other_lbl, "callback_data": "kw_tsrc:custom"}])
+    keyboard.append([{"text": cancel_lbl, "callback_data": "kw_cancel", "style": "danger"}])
+
     return text, {"inline_keyboard": keyboard}
 
 

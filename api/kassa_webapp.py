@@ -434,6 +434,16 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
       <button class="chip" data-d="yesterday" type="button" id="chipYesterday">Вчера</button>
     </div>
     <div class="date-hint" id="transferDateHint">Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.</div>
+
+    <div class="lbl" style="margin-top:14px;"><span id="lblTransferSource">5. Откуда был перевод</span></div>
+    <div class="chips" id="sourceChips">
+      <button class="chip" data-s="RocketLine" type="button">RocketLine</button>
+      <button class="chip" data-s="Ameria Credit" type="button">Ameria Credit</button>
+      <button class="chip" data-s="IDbank transfer" type="button">IDbank transfer</button>
+      <button class="chip" data-s="AmeriaTransfer" type="button">AmeriaTransfer</button>
+      <button class="chip" data-s="__custom__" type="button" id="chipSrcOther">Другое...</button>
+    </div>
+    <input type="text" id="transferSourceCustom" placeholder="Укажите банк или сервис..." style="display:none;margin-top:8px;">
   </div>
 
   <button class="primary-btn" id="submitPayBtn" type="button">✅ <span id="btnPayText">Провести оплату</span></button>
@@ -514,6 +524,10 @@ const I18N = {
     mCard: "Перевод на карту (c)",
     lblTransferDate: "4. Дата перевода на карту",
     transferDateHint: "Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.",
+    lblTransferSource: "5. Откуда был перевод",
+    chipSrcOther: "Другое...",
+    srcCustomPh: "Укажите банк или сервис...",
+    enterSourceErr: "Выберите или укажите, откуда был перевод",
     chipToday: "Сегодня",
     chipYesterday: "Вчера",
     enterDateErr: "Выберите дату перевода на карту",
@@ -556,6 +570,10 @@ const I18N = {
     mCard: "Քարտային փոխանցում (c)",
     lblTransferDate: "4. Փոխանցման ամսաթիվ",
     transferDateHint: "Այս ամսաթիվը կգրանցվի ԴԴՍ-ում, AlfaCRM-ում և փոխանցման ծանուցման մեջ։",
+    lblTransferSource: "5. Որտեղից է կատարվել փոխանցումը",
+    chipSrcOther: "Այլ...",
+    srcCustomPh: "Նշեք բանկը կամ համակարգը...",
+    enterSourceErr: "Ընտրեք կամ գրեք՝ որտեղից է կատարվել փոխանցումը",
     chipToday: "Այսօր",
     chipYesterday: "Երեկ",
     enterDateErr: "Ընտրեք փոխանցման ամսաթիվը",
@@ -594,6 +612,8 @@ let state = {
   selectedStudent: null,
   candidates: [],
   method: "n",
+  transferSource: "",
+  transferSourceCustom: false,
   lastPayment: null,
 };
 
@@ -658,6 +678,9 @@ function applyLang() {
   document.getElementById("mCard").textContent = t("mCard");
   document.getElementById("lblTransferDate").textContent = t("lblTransferDate");
   document.getElementById("transferDateHint").textContent = t("transferDateHint");
+  document.getElementById("lblTransferSource").textContent = t("lblTransferSource");
+  document.getElementById("chipSrcOther").textContent = t("chipSrcOther");
+  document.getElementById("transferSourceCustom").placeholder = t("srcCustomPh");
   document.getElementById("chipToday").textContent = t("chipToday");
   document.getElementById("chipYesterday").textContent = t("chipYesterday");
   document.getElementById("btnPayText").textContent = t("btnPay");
@@ -879,6 +902,32 @@ document.getElementById("dateChips").addEventListener("click", (e) => {
 
 document.getElementById("transferDate").addEventListener("input", syncDateChips);
 
+// Transfer source chips
+document.getElementById("sourceChips").addEventListener("click", (e) => {
+  const chip = e.target.closest(".chip");
+  if (!chip) return;
+  haptic("light");
+  const val = chip.dataset.s;
+  const customInp = document.getElementById("transferSourceCustom");
+  document.querySelectorAll("#sourceChips .chip").forEach(c => c.classList.toggle("active", c === chip));
+  if (val === "__custom__") {
+    state.transferSourceCustom = true;
+    state.transferSource = customInp.value.trim();
+    customInp.style.display = "block";
+    customInp.focus();
+  } else {
+    state.transferSourceCustom = false;
+    state.transferSource = val;
+    customInp.style.display = "none";
+  }
+});
+
+document.getElementById("transferSourceCustom").addEventListener("input", (e) => {
+  if (state.transferSourceCustom) {
+    state.transferSource = e.target.value.trim();
+  }
+});
+
 // Method selection
 document.getElementById("methodGrid").addEventListener("click", (e) => {
   const btn = e.target.closest(".m-btn");
@@ -912,7 +961,15 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
   if (state.method === "c") {
     const tDate = (document.getElementById("transferDate").value || "").trim();
     if (!tDate) { haptic("error"); showToast(t("enterDateErr")); return; }
+    const tSrc = (state.transferSource || "").trim();
+    if (tSrc.length < 2) {
+      haptic("error");
+      showToast(t("enterSourceErr"));
+      if (state.transferSourceCustom) document.getElementById("transferSourceCustom").focus();
+      return;
+    }
     payload.payment_date = tDate;
+    payload.transfer_source = tSrc;
   }
 
   const btn = document.getElementById("submitPayBtn");
@@ -927,7 +984,8 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
     state.lastPayment = data.last_payment || null;
     renderLastPayment();
     const datePart = data.payment_date ? ` · 📅 ${escapeHtml(data.payment_date)}` : "";
-    showBanner("payResult", true, `✅ <b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)}${datePart})`);
+    const srcPart = data.transfer_source ? ` · 🏦 ${escapeHtml(data.transfer_source)}` : "";
+    showBanner("payResult", true, `✅ <b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)}${datePart}${srcPart})`);
     document.getElementById("payAmount").value = "";
     document.querySelectorAll("#payChips .chip").forEach(c => c.classList.remove("active"));
   } catch (e) {

@@ -39,6 +39,7 @@ from api.kassa_widget import (
     render_candidates_card,
     render_confirm_prefix_card,
     render_transfer_date_card,
+    render_transfer_source_card,
     render_expense_card,
     render_kassa_check_card,
     _env_kassa_widget_override,
@@ -101,6 +102,13 @@ _PAYMENT_METHOD_ALIASES = {
     'с': 'c',  # Russian Cyrillic 'с'
     'ց': 'c',  # Armenian 'ց'
 }
+
+TRANSFER_SOURCES = [
+    "RocketLine",
+    "Ameria Credit",
+    "IDbank transfer",
+    "AmeriaTransfer",
+]
 
 
 def normalize_payment_method(raw: str) -> str:
@@ -181,10 +189,14 @@ def format_payment_group_text(
     payment_method: str,
     payment_date: Optional[str] = None,
     method_raw: str = "",
+    transfer_source: str = "",
 ) -> str:
     text = f"Платеж обработал(а): {executor_name}\n{customer_name} | {amount_int} | {payment_method}"
-    if normalize_payment_method(method_raw) == 'c' and payment_date:
-        text += f"\nДата перевода: {payment_date}"
+    if normalize_payment_method(method_raw) == 'c':
+        if payment_date:
+            text += f"\nДата перевода: {payment_date}"
+        if transfer_source and transfer_source.strip():
+            text += f"\nОткуда: {transfer_source.strip()}"
     return text
 
 db_initialized = False
@@ -3067,6 +3079,7 @@ async def record_payment_core(
     payment_method_raw: str,
     loc: dict,
     payment_date: Optional[str] = None,
+    transfer_source: str = "",
     bot_instance=None,
 ) -> dict:
     """Shared payment execution logic for both Telegram bot and Mini App."""
@@ -3074,6 +3087,7 @@ async def record_payment_core(
     payment_method = PAYMENT_METHODS.get(method_norm, payment_method_raw)
     tz = zoneinfo.ZoneInfo("Asia/Yerevan")
     effective_date = payment_date or datetime.now(tz).strftime("%d.%m.%Y")
+    effective_source = (transfer_source or "").strip() if method_norm == 'c' else ""
 
     response_text = format_payment_group_text(
         executor_name=executor_name,
@@ -3082,6 +3096,7 @@ async def record_payment_core(
         payment_method=payment_method,
         payment_date=effective_date,
         method_raw=method_norm,
+        transfer_source=effective_source,
     )
     dedup_key = f"{customer_id}:{amount_int}:{method_norm}"
     if method_norm == 'c':
@@ -3132,6 +3147,7 @@ async def record_payment_core(
             amount_int,
             method_norm,
             tab_name=loc.get("sheets_tab"),
+            transfer_source=effective_source,
         )
     )
 
@@ -3172,6 +3188,7 @@ async def record_payment_core(
         "method_raw": method_norm,
         "method_label": payment_method,
         "effective_date": effective_date,
+        "transfer_source": effective_source,
         "sheet_ok": sheet_success,
         "sheet_err": "" if sheet_success else str(sheet_err),
         "response_text": response_text,
@@ -3179,7 +3196,7 @@ async def record_payment_core(
     }
 
 
-async def _execute_payment(message, customer_id, payer_name, customer_name, amount_int, payment_method_raw, response_text, loc, lang, processing_msg=None, payment_date: Optional[str] = None):
+async def _execute_payment(message, customer_id, payer_name, customer_name, amount_int, payment_method_raw, response_text, loc, lang, processing_msg=None, payment_date: Optional[str] = None, transfer_source: str = ""):
     executor_name = EXECUTORS.get(message.chat.id, message.from_user.full_name)
     method_norm = normalize_payment_method(payment_method_raw)
 
@@ -3193,6 +3210,7 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
         payment_method_raw=method_norm,
         loc=loc,
         payment_date=payment_date,
+        transfer_source=transfer_source,
         bot_instance=message.bot,
     )
 
@@ -3227,6 +3245,7 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
     sheet_ok = result["sheet_ok"]
     sheet_err = result["sheet_err"]
     receipt_date = result["effective_date"] if method_norm == 'c' else None
+    receipt_source = result["transfer_source"] if method_norm == 'c' else None
 
     if await is_kassa_widget_enabled(await get_db_pool()):
         webapp_url = get_kassa_webapp_url(loc.get("code", "GN")) if message.chat.type == "private" else None
@@ -3241,6 +3260,7 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
             webapp_url=webapp_url,
             undone=False,
             payment_date=receipt_date,
+            transfer_source=receipt_source,
         )
         sent_ok = False
         if processing_msg:
@@ -3451,12 +3471,69 @@ async def _prompt_transfer_date(
     await target_message.answer(prompt_text, parse_mode="Markdown", reply_markup=builder.as_markup())
 
 
+async def _prompt_transfer_source(
+    target_message,
+    user_id: int,
+    pending_data: dict,
+    payment_date: str,
+    lang: str,
+    edit_existing: bool = False,
+):
+    """Ask user where the card transfer came from (presets or custom text)."""
+    PENDING_PAYMENTS[user_id] = {
+        "state": "need_transfer_source",
+        "customer_id": pending_data["customer_id"],
+        "payer_name": pending_data["payer_name"],
+        "customer_name": pending_data["customer_name"],
+        "amount": pending_data["amount"],
+        "method_raw": pending_data["method_raw"],
+        "response_text": pending_data["response_text"],
+        "payment_date": payment_date,
+    }
+
+    if await is_kassa_widget_enabled(await get_db_pool()):
+        card_text, card_markup = render_transfer_source_card(
+            customer_name=pending_data["customer_name"],
+            amount=pending_data["amount"],
+            payment_date=payment_date,
+            sources=TRANSFER_SOURCES,
+            lang=lang,
+        )
+        if edit_existing and target_message:
+            ok = await edit_card_message(API_TOKEN, target_message.chat.id, target_message.message_id, card_text, card_markup, get_http_client())
+            if ok:
+                return
+        ok = await send_card_message(API_TOKEN, target_message.chat.id, card_text, card_markup, get_http_client())
+        if ok:
+            return
+
+    prompt_text = t(
+        "transfer_source_prompt",
+        lang,
+        name=pending_data["customer_name"],
+        amount=pending_data["amount"],
+        date=payment_date,
+    )
+    builder = InlineKeyboardBuilder()
+    for idx, src in enumerate(TRANSFER_SOURCES):
+        builder.button(text=src, callback_data=f"kw_tsrc:{idx}")
+    builder.button(text="✍️ Այլ" if lang == "hy" else "✍️ Другое", callback_data="kw_tsrc:custom")
+    builder.button(text="❌ Չեղարկել" if lang == "hy" else "❌ Отмена", callback_data="kw_cancel")
+    builder.adjust(2, 2, 1, 1)
+    if edit_existing and target_message:
+        try:
+            await target_message.edit_text(prompt_text, parse_mode="Markdown", reply_markup=builder.as_markup())
+            return
+        except Exception:
+            pass
+    await target_message.answer(prompt_text, parse_mode="Markdown", reply_markup=builder.as_markup())
+
+
 @dp.callback_query(F.data.startswith("kw_tdate:"))
 async def callback_kw_transfer_date(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     await ensure_db()
     lang = await get_user_language(user_id)
-    loc = await get_user_location(user_id)
 
     if user_id in PROCESSING_USERS:
         await callback.answer()
@@ -3476,6 +3553,56 @@ async def callback_kw_transfer_date(callback: types.CallbackQuery):
         selected_date = now.strftime("%d.%m.%Y")
 
     await callback.answer(f"📅 {selected_date}")
+    await _prompt_transfer_source(
+        callback.message,
+        user_id,
+        pending,
+        selected_date,
+        lang,
+        edit_existing=True,
+    )
+
+
+@dp.callback_query(F.data.startswith("kw_tsrc:"))
+async def callback_kw_transfer_source(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    await ensure_db()
+    lang = await get_user_language(user_id)
+    loc = await get_user_location(user_id)
+
+    if user_id in PROCESSING_USERS:
+        await callback.answer()
+        return
+
+    pending = PENDING_PAYMENTS.get(user_id)
+    if not pending or pending.get("state") not in ("need_transfer_source", "need_transfer_source_custom"):
+        await callback.answer("❌ Сессия устарела" if lang != "hy" else "❌ Սեսիան ավարտվել է", show_alert=True)
+        return
+
+    choice = callback.data.split(":", 1)[1]
+    if choice == "custom":
+        pending["state"] = "need_transfer_source_custom"
+        await callback.answer()
+        cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="❌ Չեղարկել" if lang == "hy" else "❌ Отмена", callback_data="kw_cancel")
+        ]])
+        custom_prompt = t("transfer_source_custom_prompt", lang)
+        if callback.message:
+            try:
+                await callback.message.edit_text(custom_prompt, reply_markup=cancel_kb)
+                return
+            except Exception:
+                await callback.message.answer(custom_prompt, reply_markup=cancel_kb)
+        return
+
+    try:
+        idx = int(choice)
+        source_name = TRANSFER_SOURCES[idx]
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    await callback.answer(f"🏦 {source_name}")
     PENDING_PAYMENTS.pop(user_id, None)
     PROCESSING_USERS.add(user_id)
     try:
@@ -3496,7 +3623,8 @@ async def callback_kw_transfer_date(callback: types.CallbackQuery):
             loc,
             lang,
             processing_msg,
-            payment_date=selected_date,
+            payment_date=pending["payment_date"],
+            transfer_source=source_name,
         )
     finally:
         PROCESSING_USERS.discard(user_id)
@@ -4090,6 +4218,21 @@ async def process_payment(message: types.Message):
                             reply_markup=builder.as_markup(),
                         )
                         return
+                    await _prompt_transfer_source(
+                        message,
+                        user_id,
+                        pending,
+                        parsed_date,
+                        lang,
+                        edit_existing=False,
+                    )
+                    return
+
+                if state in ('need_transfer_source', 'need_transfer_source_custom'):
+                    src_text = text.strip()
+                    if len(src_text) < 2:
+                        await message.answer(t("transfer_source_invalid", lang))
+                        return
                     PENDING_PAYMENTS.pop(user_id, None)
                     processing_msg = await message.answer(t("payment_processing", lang))
                     await _execute_payment(
@@ -4103,7 +4246,8 @@ async def process_payment(message: types.Message):
                         loc,
                         lang,
                         processing_msg,
-                        payment_date=parsed_date,
+                        payment_date=pending['payment_date'],
+                        transfer_source=src_text,
                     )
                     return
 
@@ -4712,11 +4856,15 @@ async def api_webapp_kassa_pay(request: Request):
         return JSONResponse({"detail": "Неверная сумма или способ оплаты"}, status_code=400)
 
     payment_date = None
+    transfer_source = ""
     if method_raw == 'c':
         raw_date = str(body.get("payment_date") or "").strip()
         payment_date = parse_transfer_date(raw_date)
         if not payment_date:
             return JSONResponse({"detail": "Укажите корректную дату перевода (ДД.ММ или ДД.ММ.ГГГГ)"}, status_code=400)
+        transfer_source = str(body.get("transfer_source") or "").strip()
+        if len(transfer_source) < 2:
+            return JSONResponse({"detail": "Укажите, откуда был перевод на карту"}, status_code=400)
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
     lang = await get_user_language(user_id)
@@ -4745,6 +4893,7 @@ async def api_webapp_kassa_pay(request: Request):
             payment_method_raw=method_raw,
             loc=loc,
             payment_date=payment_date,
+            transfer_source=transfer_source,
             bot_instance=bot,
         )
 
@@ -4758,6 +4907,7 @@ async def api_webapp_kassa_pay(request: Request):
         sheet_err = result["sheet_err"]
         effective_date = result["effective_date"]
         receipt_date = effective_date if method_raw == 'c' else None
+        receipt_source = result["transfer_source"] if method_raw == 'c' else None
 
         # Send receipt card to user's private chat
         try:
@@ -4772,6 +4922,7 @@ async def api_webapp_kassa_pay(request: Request):
                 sheet_warning=("" if sheet_success else str(sheet_err)),
                 webapp_url=webapp_url,
                 payment_date=receipt_date,
+                transfer_source=receipt_source,
             )
             await send_card_message(API_TOKEN, user_id, card_text, card_markup, get_http_client())
         except Exception as e:
@@ -4783,6 +4934,7 @@ async def api_webapp_kassa_pay(request: Request):
             "amount": amount_int,
             "method_label": method_label,
             "payment_date": receipt_date,
+            "transfer_source": receipt_source,
             "sheet_ok": sheet_success,
             "last_payment": {"pay_id": result["pay_id"], "name": customer_name, "amount": amount_int},
         }

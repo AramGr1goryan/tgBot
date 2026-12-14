@@ -31,7 +31,7 @@ def get_creds():
 
 agcm = gspread_asyncio.AsyncioGspreadClientManager(get_creds)
 
-async def append_payment_to_sheet(date_str: str, student_name: str, amount: int, method_raw: str, tab_name: str = None):
+async def append_payment_to_sheet(date_str: str, student_name: str, amount: int, method_raw: str, tab_name: str = None, transfer_source: str = ""):
     sheet_id = os.environ.get("GOOGLE_SHEET_ID")
     if not tab_name:
         tab_name = os.environ.get("GOOGLE_SHEET_TAB_NAME", "Оплаты Манташяна")
@@ -57,7 +57,11 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
             
         cash_income = amount if method_raw == 'n' else ""
         cashless_income = amount if method_raw in ('b.n', 'c') else ""
-        transfer_note = "Перевод на карту" if method_raw == 'c' else ""
+        if method_raw == 'c':
+            src_clean = (transfer_source or "").strip()
+            transfer_note = f"Перевод на карту ({src_clean})" if src_clean else "Перевод на карту"
+        else:
+            transfer_note = ""
         
         # Format:
         # A: ""
