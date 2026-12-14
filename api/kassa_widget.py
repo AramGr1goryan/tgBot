@@ -115,8 +115,9 @@ def render_kassa_hub_card(
         guide = (
             "<blockquote>"
             "💵 <b>Արագ վճարում տեքստով՝</b>\n"
-            "<code>Անուն Ազգանուն Գումար n/b.n</code>\n"
-            "<i>Օրինակ՝</i> <code>Aram Grigoryan 50000 n</code>\n\n"
+            "<code>Անուն Ազգանուն Գումար n/b.n/c</code>\n"
+            "<i>Օրինակ՝</i> <code>Aram Grigoryan 50000 n</code>\n"
+            "<i>Քարտային փոխանցում՝</i> <code>c</code> կամ <code>ց</code>\n\n"
             "💸 <b>Ծախս՝</b> <code>/rc [գումար] [պատճառ]</code>\n"
             "📊 <b>Ստուգում՝</b> <code>/check [գումար]</code>"
             "</blockquote>"
@@ -125,8 +126,9 @@ def render_kassa_hub_card(
         guide = (
             "<blockquote>"
             "💵 <b>Быстрая оплата текстом:</b>\n"
-            "<code>Имя Фамилия Сумма n/b.n</code>\n"
-            "<i>Пример:</i> <code>Aram Grigoryan 50000 n</code>\n\n"
+            "<code>Имя Фамилия Сумма n/b.n/c</code>\n"
+            "<i>Пример:</i> <code>Aram Grigoryan 50000 n</code>\n"
+            "<i>Перевод на карту:</i> <code>c</code> или <code>ց</code>\n\n"
             "💸 <b>Расход:</b> <code>/rc [сумма] [причина]</code>\n"
             "📊 <b>Сверка:</b> <code>/check [сумма]</code>"
             "</blockquote>"
@@ -193,6 +195,7 @@ def render_payment_receipt_card(
     sheet_warning: str = "",
     webapp_url: Optional[str] = None,
     undone: bool = False,
+    payment_date: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Build sleek HTML receipt card after a payment is recorded."""
     is_hy = (lang == "hy")
@@ -212,12 +215,18 @@ def render_payment_receipt_card(
     if undone:
         status_str = "Չեղարկված է / Отменён ❌"
 
+    date_line = ""
+    if payment_date:
+        safe_date = html_lib.escape(str(payment_date))
+        date_line = f"📅 Ամսաթիվ՝ <b>{safe_date}</b>\n" if is_hy else f"📅 Дата перевода: <b>{safe_date}</b>\n"
+
     if is_hy:
         body = (
             "<blockquote>"
             f"👤 Աշակերտ՝ <b>{safe_cust}</b>\n"
             f"💰 Գումար՝ <b>{amt_str} AMD</b>\n"
             f"💳 Եղանակ՝ <b>{safe_method}</b>\n"
+            f"{date_line}"
             f"📍 Մասնաճյուղ՝ <b>{safe_loc}</b>\n"
             f"👩‍💼 Ադմին՝ <b>{safe_exec}</b>\n"
             f"📊 Կարգավիճակ՝ <b>{status_str}</b>"
@@ -229,6 +238,7 @@ def render_payment_receipt_card(
             f"👤 Ученик: <b>{safe_cust}</b>\n"
             f"💰 Сумма: <b>{amt_str} AMD</b>\n"
             f"💳 Способ: <b>{safe_method}</b>\n"
+            f"{date_line}"
             f"📍 Филиал: <b>{safe_loc}</b>\n"
             f"👩‍💼 Админ: <b>{safe_exec}</b>\n"
             f"📊 Статус: <b>{status_str}</b>"
@@ -390,6 +400,60 @@ def render_confirm_prefix_card(
             {"text": yes_lbl, "callback_data": "conf_yes", "style": "success"},
             {"text": no_lbl, "callback_data": "conf_no", "style": "danger"},
         ]
+    ]
+    return text, {"inline_keyboard": keyboard}
+
+
+def render_transfer_date_card(
+    customer_name: str,
+    amount: int,
+    today_str: str,
+    yesterday_str: str,
+    lang: str = "hy",
+) -> Tuple[str, Dict[str, Any]]:
+    """Build interactive card asking for card transfer date."""
+    is_hy = (lang == "hy")
+    safe_cust = html_lib.escape(str(customer_name))
+    amt_str = _fmt_amd(amount)
+    ex_short = today_str[:5]
+
+    if is_hy:
+        text = (
+            "📅 <b>Նշեք քարտային փոխանցման ամսաթիվը</b>\n\n"
+            "<blockquote>"
+            f"👤 Աշակերտ՝ <b>{safe_cust}</b>\n"
+            f"💰 Գումար՝ <b>{amt_str} AMD</b>\n"
+            "💳 Եղանակ՝ <b>Перевод на карту</b>"
+            "</blockquote>\n"
+            f"Սեղմեք կոճակին կամ ուղարկեք ամսաթիվը <code>ՕՕ.ԱԱ</code> կամ <code>ՕՕ.ԱԱ.ՏՏՏՏ</code> ձևաչափով\n"
+            f"<i>Օրինակ՝</i> <code>{ex_short}</code> կամ <code>{today_str}</code>"
+        )
+        today_lbl = f"📅 Այսօր ({today_str[:5]})"
+        yest_lbl = f"🗓 Երեկ ({yesterday_str[:5]})"
+        cancel_lbl = "❌ Չեղարկել"
+    else:
+        text = (
+            "📅 <b>Укажите дату перевода на карту</b>\n\n"
+            "<blockquote>"
+            f"👤 Ученик: <b>{safe_cust}</b>\n"
+            f"💰 Сумма: <b>{amt_str} AMD</b>\n"
+            "💳 Способ: <b>Перевод на карту</b>"
+            "</blockquote>\n"
+            f"Нажмите кнопку ниже или введите дату в формате <code>ДД.ММ</code> или <code>ДД.ММ.ГГГГ</code>\n"
+            f"<i>Пример:</i> <code>{ex_short}</code> или <code>{today_str}</code>"
+        )
+        today_lbl = f"📅 Сегодня ({today_str[:5]})"
+        yest_lbl = f"🗓 Вчера ({yesterday_str[:5]})"
+        cancel_lbl = "❌ Отмена"
+
+    keyboard = [
+        [
+            {"text": today_lbl, "callback_data": "kw_tdate:today", "style": "primary"},
+            {"text": yest_lbl, "callback_data": "kw_tdate:yesterday"},
+        ],
+        [
+            {"text": cancel_lbl, "callback_data": "kw_cancel", "style": "danger"},
+        ],
     ]
     return text, {"inline_keyboard": keyboard}
 

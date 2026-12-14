@@ -56,7 +56,8 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
             pass
             
         cash_income = amount if method_raw == 'n' else ""
-        cashless_income = amount if method_raw == 'b.n' else ""
+        cashless_income = amount if method_raw in ('b.n', 'c') else ""
+        entry_name = f"{student_name} (Перевод на карту)" if method_raw == 'c' else student_name
         
         # Format:
         # A: ""
@@ -75,7 +76,7 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
             month,            # B
             date_str,         # C
             "Приход",         # D
-            student_name,     # E
+            entry_name,       # E
             cash_income,      # F
             "",               # G
         ]

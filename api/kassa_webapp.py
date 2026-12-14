@@ -288,6 +288,9 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
   }
   .m-btn.sel.n { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
   .m-btn.sel.bn { border-color: var(--accent); background: rgba(59,130,246,0.15); color: var(--accent); }
+  .m-btn.c { grid-column: 1 / -1; }
+  .m-btn.sel.c { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
+  .date-hint { margin-top: 6px; font-size: 12px; color: var(--hint); }
 
   .primary-btn {
     width: 100%;
@@ -419,7 +422,18 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
     <div class="methods" id="methodGrid">
       <button class="m-btn sel n" data-m="n" type="button">💵 <span id="mCash">Наличные (n)</span></button>
       <button class="m-btn bn" data-m="b.n" type="button">💳 <span id="mTerm">Терминал (b.n)</span></button>
+      <button class="m-btn c" data-m="c" type="button">📲 <span id="mCard">Перевод на карту (c)</span></button>
     </div>
+  </div>
+
+  <div class="box" id="transferDateBox" style="display:none;">
+    <div class="lbl"><span id="lblTransferDate">4. Дата перевода на карту</span></div>
+    <input type="date" id="transferDate">
+    <div class="chips" id="dateChips">
+      <button class="chip" data-d="today" type="button" id="chipToday">Сегодня</button>
+      <button class="chip" data-d="yesterday" type="button" id="chipYesterday">Вчера</button>
+    </div>
+    <div class="date-hint" id="transferDateHint">Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.</div>
   </div>
 
   <button class="primary-btn" id="submitPayBtn" type="button">✅ <span id="btnPayText">Провести оплату</span></button>
@@ -497,6 +511,12 @@ const I18N = {
     lblMethod: "3. Способ оплаты",
     mCash: "Наличные (n)",
     mTerm: "Терминал (b.n)",
+    mCard: "Перевод на карту (c)",
+    lblTransferDate: "4. Дата перевода на карту",
+    transferDateHint: "Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.",
+    chipToday: "Сегодня",
+    chipYesterday: "Вчера",
+    enterDateErr: "Выберите дату перевода на карту",
     btnPay: "Провести оплату",
     paying: "Проводим в CRM и ДДС...",
     lblLastPay: "Последний платёж",
@@ -533,6 +553,12 @@ const I18N = {
     lblMethod: "3. Վճարման եղանակ",
     mCash: "Կանխիկ (n)",
     mTerm: "Տերմինալ (b.n)",
+    mCard: "Քարտային փոխանցում (c)",
+    lblTransferDate: "4. Փոխանցման ամսաթիվ",
+    transferDateHint: "Այս ամսաթիվը կգրանցվի ԴԴՍ-ում, AlfaCRM-ում և փոխանցման ծանուցման մեջ։",
+    chipToday: "Այսօր",
+    chipYesterday: "Երեկ",
+    enterDateErr: "Ընտրեք փոխանցման ամսաթիվը",
     btnPay: "Գրանցել վճարումը",
     paying: "Գրանցվում է CRM և ԴԴՍ...",
     lblLastPay: "Վերջին վճարումը",
@@ -629,6 +655,11 @@ function applyLang() {
   document.getElementById("lblMethod").textContent = t("lblMethod");
   document.getElementById("mCash").textContent = t("mCash");
   document.getElementById("mTerm").textContent = t("mTerm");
+  document.getElementById("mCard").textContent = t("mCard");
+  document.getElementById("lblTransferDate").textContent = t("lblTransferDate");
+  document.getElementById("transferDateHint").textContent = t("transferDateHint");
+  document.getElementById("chipToday").textContent = t("chipToday");
+  document.getElementById("chipYesterday").textContent = t("chipYesterday");
   document.getElementById("btnPayText").textContent = t("btnPay");
   document.getElementById("lblLastPay").textContent = t("lblLastPay");
   document.getElementById("btnUndoText").textContent = t("btnUndo");
@@ -809,6 +840,45 @@ function wireChips(containerId, inputId) {
 wireChips("payChips", "payAmount");
 wireChips("rcChips", "rcAmount");
 
+// Date helpers for card transfer
+function isoDateOffset(daysOffset = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + daysOffset);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function updateTransferDateVisibility() {
+  const box = document.getElementById("transferDateBox");
+  const inp = document.getElementById("transferDate");
+  const isCard = state.method === "c";
+  box.style.display = isCard ? "block" : "none";
+  if (isCard && !inp.value) {
+    inp.value = isoDateOffset(0);
+    syncDateChips();
+  }
+}
+
+function syncDateChips() {
+  const val = document.getElementById("transferDate").value;
+  const todayIso = isoDateOffset(0);
+  const yestIso = isoDateOffset(-1);
+  document.getElementById("chipToday").classList.toggle("active", val === todayIso);
+  document.getElementById("chipYesterday").classList.toggle("active", val === yestIso);
+}
+
+document.getElementById("dateChips").addEventListener("click", (e) => {
+  const chip = e.target.closest(".chip");
+  if (!chip) return;
+  haptic("light");
+  document.getElementById("transferDate").value = chip.dataset.d === "yesterday" ? isoDateOffset(-1) : isoDateOffset(0);
+  syncDateChips();
+});
+
+document.getElementById("transferDate").addEventListener("input", syncDateChips);
+
 // Method selection
 document.getElementById("methodGrid").addEventListener("click", (e) => {
   const btn = e.target.closest(".m-btn");
@@ -816,6 +886,7 @@ document.getElementById("methodGrid").addEventListener("click", (e) => {
   haptic("light");
   state.method = btn.dataset.m;
   document.querySelectorAll(".m-btn").forEach(b => b.classList.toggle("sel", b === btn));
+  updateTransferDateVisibility();
 });
 
 function showBanner(id, ok, html) {
@@ -831,24 +902,32 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
   const amount = Number(document.getElementById("payAmount").value);
   if (!Number.isInteger(amount) || amount <= 0) { haptic("error"); showToast(t("enterAmountErr")); return; }
 
+  const payload = {
+    customer_id: state.selectedStudent.id,
+    amount: amount,
+    method: state.method,
+    location: state.locCode,
+    apply_prefix: !state.selectedStudent.has_prefix
+  };
+  if (state.method === "c") {
+    const tDate = (document.getElementById("transferDate").value || "").trim();
+    if (!tDate) { haptic("error"); showToast(t("enterDateErr")); return; }
+    payload.payment_date = tDate;
+  }
+
   const btn = document.getElementById("submitPayBtn");
   btn.disabled = true;
   document.getElementById("btnPayText").textContent = t("paying");
   try {
     const data = await apiFetch("/api/webapp/kassa/pay", {
       method: "POST",
-      body: JSON.stringify({
-        customer_id: state.selectedStudent.id,
-        amount: amount,
-        method: state.method,
-        location: state.locCode,
-        apply_prefix: !state.selectedStudent.has_prefix
-      })
+      body: JSON.stringify(payload)
     });
     haptic("success");
     state.lastPayment = data.last_payment || null;
     renderLastPayment();
-    showBanner("payResult", true, `✅ <b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)})`);
+    const datePart = data.payment_date ? ` · 📅 ${escapeHtml(data.payment_date)}` : "";
+    showBanner("payResult", true, `✅ <b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)}${datePart})`);
     document.getElementById("payAmount").value = "";
     document.querySelectorAll("#payChips .chip").forEach(c => c.classList.remove("active"));
   } catch (e) {

@@ -38,6 +38,7 @@ from api.kassa_widget import (
     render_payment_receipt_card,
     render_candidates_card,
     render_confirm_prefix_card,
+    render_transfer_date_card,
     render_expense_card,
     render_kassa_check_card,
     _env_kassa_widget_override,
@@ -49,6 +50,8 @@ API_TOKEN = os.getenv("BOT_TOKEN")
 POSTGRES_URL = os.getenv("POSTGRES_URL")
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
 TOPIC_THREAD_ID = os.getenv("TOPIC_THREAD_ID")
+PAYMENTS_TRANSFERS_TOPIC_ID = os.getenv("PAYMENTS_TRANSFERS_TOPIC_ID")
+ALFACRM_CARD_ACCOUNT_ID = os.getenv("ALFACRM_CARD_ACCOUNT_ID")
 ALFACRM_EMAIL = (os.getenv("ALFACRM_EMAIL") or "").strip()
 ALFACRM_API_KEY = (os.getenv("ALFACRM_API_KEY") or "").strip()
 ADMIN_ID = 1472817960
@@ -87,8 +90,102 @@ app = FastAPI()
 
 PAYMENT_METHODS = {
     'n': 'Наличка',
-    'b.n': 'На терминал'
+    'b.n': 'На терминал',
+    'c': 'Перевод на карту',
 }
+
+_PAYMENT_METHOD_ALIASES = {
+    'n': 'n',
+    'b.n': 'b.n',
+    'c': 'c',
+    'с': 'c',  # Russian Cyrillic 'с'
+    'ց': 'c',  # Armenian 'ց'
+}
+
+
+def normalize_payment_method(raw: str) -> str:
+    """Normalize payment method marker (case-insensitive, supports c / с / ց)."""
+    cleaned = (raw or "").strip().lower()
+    return _PAYMENT_METHOD_ALIASES.get(cleaned, cleaned)
+
+
+def parse_transfer_date(raw: str) -> Optional[str]:
+    """Parse date from DD.MM, DD.MM.YYYY, DD/MM, DD/MM/YYYY, or YYYY-MM-DD into DD.MM.YYYY."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    tz = zoneinfo.ZoneInfo("Asia/Yerevan")
+    current_year = datetime.now(tz).year
+
+    m_iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_iso:
+        year, month, day = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+    else:
+        m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", s)
+        if not m:
+            return None
+        day, month = int(m.group(1)), int(m.group(2))
+        year_raw = m.group(3)
+        if year_raw is None:
+            year = current_year
+        elif len(year_raw) == 2:
+            year = 2000 + int(year_raw)
+        elif len(year_raw) == 4:
+            year = int(year_raw)
+        else:
+            return None
+
+    try:
+        dt = datetime(year, month, day)
+        return dt.strftime("%d.%m.%Y")
+    except ValueError:
+        return None
+
+
+def _parse_topic_id(raw_val: Optional[str]) -> Optional[int]:
+    if not raw_val:
+        return None
+    s = str(raw_val).strip()
+    if not s or s.lower() == "none":
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def get_payment_topic_thread_id(method_raw: str) -> Optional[int]:
+    """Return Telegram Forum topic thread_id for the payment method."""
+    if normalize_payment_method(method_raw) == 'c':
+        return _parse_topic_id(PAYMENTS_TRANSFERS_TOPIC_ID)
+    return _parse_topic_id(TOPIC_THREAD_ID)
+
+
+def get_card_pay_account_id(accounts: dict) -> Optional[int]:
+    """Resolve AlfaCRM pay_account_id for card transfers ('c')."""
+    if ALFACRM_CARD_ACCOUNT_ID and str(ALFACRM_CARD_ACCOUNT_ID).strip():
+        try:
+            return int(str(ALFACRM_CARD_ACCOUNT_ID).strip())
+        except ValueError:
+            print(f"Invalid ALFACRM_CARD_ACCOUNT_ID: {ALFACRM_CARD_ACCOUNT_ID}")
+    if accounts and accounts.get("card"):
+        return accounts.get("card")
+    # Default from accounts.json: {"id": 2, "name": "На карту"}
+    return 2
+
+
+def format_payment_group_text(
+    executor_name: str,
+    customer_name: str,
+    amount_int: int,
+    payment_method: str,
+    payment_date: Optional[str] = None,
+    method_raw: str = "",
+) -> str:
+    text = f"Платеж обработал(а): {executor_name}\n{customer_name} | {amount_int} | {payment_method}"
+    if normalize_payment_method(method_raw) == 'c' and payment_date:
+        text += f"\nДата перевода: {payment_date}"
+    return text
 
 db_initialized = False
 BANNED_USERS = set()
@@ -746,7 +843,8 @@ async def add_customer_to_alfacrm_group(group_id: int, customer_id: int, group_o
     return False, "Unknown error"
 
 async def create_alfacrm_payment(customer_id: int, amount: int, method_raw: str,
-                                  payer_name: str, location_config: dict = None):
+                                  payer_name: str, location_config: dict = None,
+                                  document_date: Optional[str] = None):
     """Create payment in CRM. Uses location_config for account IDs and location_id."""
     token = await get_alfacrm_token()
     if not token: return False, "Անհնար է ստանալ AlfaCRM թոքեն (Token error)"
@@ -764,11 +862,13 @@ async def create_alfacrm_payment(customer_id: int, amount: int, method_raw: str,
         return False, f"Դրամարկղները նշված չեն այս մասնաճյուղի համար ({loc.get('name', 'GN')})"
     
     # Account Mapping by method
-    method = method_raw.lower()
+    method = normalize_payment_method(method_raw)
     if method == 'n':
         pay_account_id = accounts.get("cash")
     elif method == 'b.n':
         pay_account_id = accounts.get("terminal")
+    elif method == 'c':
+        pay_account_id = get_card_pay_account_id(accounts)
     else:
         pay_account_id = None
         
@@ -784,11 +884,11 @@ async def create_alfacrm_payment(customer_id: int, amount: int, method_raw: str,
     if amount <= 0:
         return False, f"Գումարը պետք է լինի 0-ից մեծ: Նշված է՝ {amount}"
         
-    today = datetime.now(zoneinfo.ZoneInfo('Asia/Yerevan')).strftime("%d.%m.%Y")
+    effective_date = document_date or datetime.now(zoneinfo.ZoneInfo('Asia/Yerevan')).strftime("%d.%m.%Y")
     
     payload = {
         "customer_id": customer_id,
-        "document_date": today,
+        "document_date": effective_date,
         "pay_account_id": pay_account_id,
         "pay_item_id": income_item_id,
         "pay_type_id": 1,
@@ -2821,10 +2921,16 @@ async def process_confirm_prefix_callback(callback: types.CallbackQuery):
     PROCESSING_USERS.add(user_id)
     try:
         customer = pending['customer']
-        processing_msg = await callback.message.edit_text(t("payment_processing", lang))
         new_name = apply_crm_prefix(customer.get('name', ''), loc['crm_prefix'])
         await update_alfacrm_customer_name(customer['id'], new_name)
         payer_name = customer.get('legal_name') or new_name
+        if normalize_payment_method(pending['method_raw']) == 'c':
+            await _prompt_transfer_date(
+                callback.message, user_id, customer['id'], payer_name, new_name,
+                pending['amount'], pending['method_raw'], pending['response_text'], lang, edit_existing=True
+            )
+            return
+        processing_msg = await callback.message.edit_text(t("payment_processing", lang))
         await _execute_payment(callback.message, customer['id'], payer_name, new_name, pending['amount'], pending['method_raw'], pending['response_text'], loc, lang, processing_msg)
     finally:
         PROCESSING_USERS.discard(user_id)
@@ -2939,132 +3045,215 @@ async def _delete_recent_payment(dedup_key: str = None, pay_id: str = None):
         except Exception as e:
             print(f"Error deleting recent_payment: {e}")
 
-async def _execute_payment(message, customer_id, payer_name, customer_name, amount_int, payment_method_raw, response_text, loc, lang, processing_msg=None):
-    executor_name = EXECUTORS.get(message.chat.id, message.from_user.full_name)
-    payment_method = PAYMENT_METHODS.get(payment_method_raw, payment_method_raw)
-    
-    response_text = f"Платеж обработал(а): {executor_name}\n{customer_name} | {amount_int} | {payment_method}"
-    dedup_key = f"{customer_id}:{amount_int}:{payment_method_raw.lower()}"
-    
-    # Prevent duplicate payment if the same payment is currently processing or was just completed
+async def _notify_payment_group(bot_instance, method_raw: str, text: str):
+    if not GROUP_CHAT_ID or not bot_instance:
+        return
+    try:
+        chat_id_int = int(GROUP_CHAT_ID)
+        thread_id_int = get_payment_topic_thread_id(method_raw)
+        await bot_instance.send_message(chat_id_int, text, message_thread_id=thread_id_int)
+    except Exception as e:
+        print(f"Failed to send payment notification to group: {e}")
+
+
+async def record_payment_core(
+    *,
+    state_owner_id: int,
+    executor_name: str,
+    customer_id: int,
+    payer_name: str,
+    customer_name: str,
+    amount_int: int,
+    payment_method_raw: str,
+    loc: dict,
+    payment_date: Optional[str] = None,
+    bot_instance=None,
+) -> dict:
+    """Shared payment execution logic for both Telegram bot and Mini App."""
+    method_norm = normalize_payment_method(payment_method_raw)
+    payment_method = PAYMENT_METHODS.get(method_norm, payment_method_raw)
+    tz = zoneinfo.ZoneInfo("Asia/Yerevan")
+    effective_date = payment_date or datetime.now(tz).strftime("%d.%m.%Y")
+
+    response_text = format_payment_group_text(
+        executor_name=executor_name,
+        customer_name=customer_name,
+        amount_int=amount_int,
+        payment_method=payment_method,
+        payment_date=effective_date,
+        method_raw=method_norm,
+    )
+    dedup_key = f"{customer_id}:{amount_int}:{method_norm}"
+    if method_norm == 'c':
+        dedup_key = f"{dedup_key}:{effective_date}"
+
     existing = await _get_recent_payment(dedup_key)
     if existing:
         if existing.get("status") == "processing":
-            wait_msg = (
-                "⏳ Այս վճարումը արդեն մշակվում է, խնդրում ենք սպասել մի քանի վայրկյան..."
-                if lang == "hy"
-                else "⏳ Этот платёж уже обрабатывается, пожалуйста, подождите несколько секунд..."
-            )
-            if processing_msg:
-                await processing_msg.edit_text(wait_msg)
-            else:
-                await message.answer(wait_msg)
-            return
+            return {"status": "duplicate_processing", "response_text": response_text, "dedup_key": dedup_key}
         elif existing.get("status") == "completed":
             saved_text = existing.get("response_text") or response_text
-            LAST_PAYMENTS[message.chat.id] = {
+            LAST_PAYMENTS[state_owner_id] = {
                 "pay_id": existing.get("pay_id"),
                 "amount": amount_int,
                 "name": customer_name,
+                "method_raw": method_norm,
                 "sheet_row": existing.get("sheet_row"),
                 "tab_name": existing.get("tab_name") or loc.get("sheets_tab"),
                 "dedup_key": dedup_key,
             }
-            if processing_msg:
-                await processing_msg.edit_text(t("payment_success", lang, name=customer_name, text=saved_text))
-            else:
-                await message.answer(t("payment_success", lang, name=customer_name, text=saved_text))
+            return {
+                "status": "duplicate_completed",
+                "response_text": saved_text,
+                "pay_id": existing.get("pay_id"),
+                "dedup_key": dedup_key,
+            }
+
+    await _save_recent_payment(dedup_key, customer_id, amount_int, method_norm, "processing", response_text=response_text)
+
+    success, error_msg_or_id = await asyncio.shield(
+        create_alfacrm_payment(
+            customer_id,
+            amount_int,
+            method_norm,
+            payer_name,
+            location_config=loc,
+            document_date=effective_date,
+        )
+    )
+    if not success:
+        await _delete_recent_payment(dedup_key=dedup_key)
+        return {"status": "crm_error", "error": error_msg_or_id}
+
+    sheet_success, sheet_err = await asyncio.shield(
+        append_payment_to_sheet(
+            effective_date,
+            customer_name,
+            amount_int,
+            method_norm,
+            tab_name=loc.get("sheets_tab"),
+        )
+    )
+
+    row_idx = None
+    if sheet_success:
+        row_match = re.search(r"row (\d+)", str(sheet_err))
+        if row_match:
+            row_idx = int(row_match.group(1))
+    else:
+        response_text += f"\n\n⚠️ **Ուշադրություն (Внимание):** Alfa CRM-ում գրանցվել է, բայց ԴԴՍ աղյուսակում ավելացնելիս առաջացավ սխալ: Ստուգեք աղյուսակը:\nՊատճառ՝ {sheet_err}"
+
+    await _save_recent_payment(
+        dedup_key, customer_id, amount_int, method_norm,
+        "completed", pay_id=str(error_msg_or_id), sheet_row=row_idx,
+        tab_name=loc.get("sheets_tab"), response_text=response_text
+    )
+
+    last_pay_obj = {
+        "pay_id": str(error_msg_or_id),
+        "amount": amount_int,
+        "name": customer_name,
+        "method_raw": method_norm,
+        "method_label": payment_method,
+        "executor_name": executor_name,
+        "loc_code": loc.get("code", "GN"),
+        "loc_name": loc.get("name", ""),
+        "sheet_row": row_idx,
+        "tab_name": loc.get("sheets_tab"),
+        "dedup_key": dedup_key,
+    }
+    LAST_PAYMENTS[state_owner_id] = last_pay_obj
+
+    await _notify_payment_group(bot_instance, method_norm, response_text)
+
+    return {
+        "status": "ok",
+        "pay_id": str(error_msg_or_id),
+        "method_raw": method_norm,
+        "method_label": payment_method,
+        "effective_date": effective_date,
+        "sheet_ok": sheet_success,
+        "sheet_err": "" if sheet_success else str(sheet_err),
+        "response_text": response_text,
+        "last_payment": last_pay_obj,
+    }
+
+
+async def _execute_payment(message, customer_id, payer_name, customer_name, amount_int, payment_method_raw, response_text, loc, lang, processing_msg=None, payment_date: Optional[str] = None):
+    executor_name = EXECUTORS.get(message.chat.id, message.from_user.full_name)
+    method_norm = normalize_payment_method(payment_method_raw)
+
+    result = await record_payment_core(
+        state_owner_id=message.chat.id,
+        executor_name=executor_name,
+        customer_id=customer_id,
+        payer_name=payer_name,
+        customer_name=customer_name,
+        amount_int=amount_int,
+        payment_method_raw=method_norm,
+        loc=loc,
+        payment_date=payment_date,
+        bot_instance=message.bot,
+    )
+
+    st = result["status"]
+    if st == "duplicate_processing":
+        wait_msg = (
+            "⏳ Այս վճարումը արդեն մշակվում է, խնդրում ենք սպասել մի քանի վայրկյան..."
+            if lang == "hy"
+            else "⏳ Этот платёж уже обрабатывается, пожалуйста, подождите несколько секунд..."
+        )
+        if processing_msg:
+            await processing_msg.edit_text(wait_msg)
+        else:
+            await message.answer(wait_msg)
+        return
+    if st == "duplicate_completed":
+        saved_text = result["response_text"]
+        if processing_msg:
+            await processing_msg.edit_text(t("payment_success", lang, name=customer_name, text=saved_text))
+        else:
+            await message.answer(t("payment_success", lang, name=customer_name, text=saved_text))
+        return
+    if st == "crm_error":
+        if processing_msg:
+            await processing_msg.edit_text(t("payment_error", lang, msg=result["error"]))
+        else:
+            await message.answer(t("payment_error", lang, msg=result["error"]))
+        return
+
+    payment_method = result["method_label"]
+    final_text = result["response_text"]
+    sheet_ok = result["sheet_ok"]
+    sheet_err = result["sheet_err"]
+    receipt_date = result["effective_date"] if method_norm == 'c' else None
+
+    if await is_kassa_widget_enabled(await get_db_pool()):
+        webapp_url = get_kassa_webapp_url(loc.get("code", "GN")) if message.chat.type == "private" else None
+        card_text, card_markup = render_payment_receipt_card(
+            customer_name=customer_name,
+            amount=amount_int,
+            method_label=payment_method,
+            executor_name=executor_name,
+            loc_name=loc.get("name", ""),
+            lang=lang,
+            sheet_warning=("" if sheet_ok else sheet_err),
+            webapp_url=webapp_url,
+            undone=False,
+            payment_date=receipt_date,
+        )
+        sent_ok = False
+        if processing_msg:
+            sent_ok = await edit_card_message(API_TOKEN, message.chat.id, processing_msg.message_id, card_text, card_markup, get_http_client())
+        if not sent_ok:
+            sent_ok = await send_card_message(API_TOKEN, message.chat.id, card_text, card_markup, get_http_client())
+        if sent_ok:
             return
 
-    await _save_recent_payment(dedup_key, customer_id, amount_int, payment_method_raw.lower(), "processing", response_text=response_text)
-    
-    success, error_msg_or_id = await asyncio.shield(
-        create_alfacrm_payment(customer_id, amount_int, payment_method_raw, payer_name, location_config=loc)
-    )
-    
-    if success:
-        import zoneinfo
-        from datetime import datetime
-        tz = zoneinfo.ZoneInfo("Asia/Yerevan")
-        date_str = datetime.now(tz).strftime("%d.%m.%Y")
-        
-        sheet_success, sheet_err = await asyncio.shield(
-            append_payment_to_sheet(date_str, customer_name, amount_int, payment_method_raw, tab_name=loc.get("sheets_tab"))
-        )
-        
-        row_idx = None
-        if sheet_success:
-            import re
-            row_match = re.search(r"row (\d+)", sheet_err)
-            if row_match:
-                row_idx = int(row_match.group(1))
-                
-        if not sheet_success:
-            response_text += f"\n\n⚠️ **Ուշադրություն (Внимание):** Alfa CRM-ում գրանցվել է, բայց ԴԴՍ աղյուսակում ավելացնելիս առաջացավ սխալ: Ստուգեք աղյուսակը:\nՊատճառ՝ {sheet_err}"
-            
-        await _save_recent_payment(
-            dedup_key, customer_id, amount_int, payment_method_raw.lower(),
-            "completed", pay_id=str(error_msg_or_id), sheet_row=row_idx,
-            tab_name=loc.get("sheets_tab"), response_text=response_text
-        )
-        
-        LAST_PAYMENTS[message.chat.id] = {
-            "pay_id": error_msg_or_id, 
-            "amount": amount_int, 
-            "name": customer_name,
-            "method_label": payment_method,
-            "executor_name": executor_name,
-            "loc_code": loc.get("code", "GN"),
-            "loc_name": loc.get("name", ""),
-            "sheet_row": row_idx,
-            "tab_name": loc.get("sheets_tab"),
-            "dedup_key": dedup_key,
-        }
-
-        if await is_kassa_widget_enabled(await get_db_pool()):
-            webapp_url = get_kassa_webapp_url(loc.get("code", "GN")) if message.chat.type == "private" else None
-            card_text, card_markup = render_payment_receipt_card(
-                customer_name=customer_name,
-                amount=amount_int,
-                method_label=payment_method,
-                executor_name=executor_name,
-                loc_name=loc.get("name", ""),
-                lang=lang,
-                sheet_warning=("" if sheet_success else str(sheet_err)),
-                webapp_url=webapp_url,
-                undone=False,
-            )
-            sent_ok = False
-            if processing_msg:
-                sent_ok = await edit_card_message(API_TOKEN, message.chat.id, processing_msg.message_id, card_text, card_markup, get_http_client())
-            if not sent_ok:
-                sent_ok = await send_card_message(API_TOKEN, message.chat.id, card_text, card_markup, get_http_client())
-            if not sent_ok:
-                if processing_msg:
-                    await processing_msg.edit_text(t("payment_success", lang, name=customer_name, text=response_text))
-                else:
-                    await message.answer(t("payment_success", lang, name=customer_name, text=response_text))
-        else:
-            if processing_msg:
-                await processing_msg.edit_text(t("payment_success", lang, name=customer_name, text=response_text))
-            else:
-                await message.answer(t("payment_success", lang, name=customer_name, text=response_text))
-            
-        if GROUP_CHAT_ID:
-            try:
-                chat_id_int = int(GROUP_CHAT_ID)
-                thread_id_int = int(TOPIC_THREAD_ID) if TOPIC_THREAD_ID and TOPIC_THREAD_ID.strip() != "None" else None
-                await message.bot.send_message(
-                    chat_id_int, response_text, message_thread_id=thread_id_int
-                )
-            except Exception as e:
-                print(f"Failed to send to group: {e}")
+    if processing_msg:
+        await processing_msg.edit_text(t("payment_success", lang, name=customer_name, text=final_text))
     else:
-        await _delete_recent_payment(dedup_key=dedup_key)
-        if processing_msg:
-            await processing_msg.edit_text(t("payment_error", lang, msg=error_msg_or_id))
-        else:
-            await message.answer(t("payment_error", lang, msg=error_msg_or_id))
+        await message.answer(t("payment_success", lang, name=customer_name, text=final_text))
 
 
 async def _perform_undo_payment(user_id: int, fallback_full_name: str, lang: str):
@@ -3106,7 +3295,7 @@ async def _perform_undo_payment(user_id: int, fallback_full_name: str, lang: str
         try:
             executor_name = EXECUTORS.get(user_id, fallback_full_name)
             chat_id_int = int(GROUP_CHAT_ID)
-            thread_id_int = int(TOPIC_THREAD_ID) if TOPIC_THREAD_ID and TOPIC_THREAD_ID.strip() != "None" else None
+            thread_id_int = get_payment_topic_thread_id(last_pay.get("method_raw", ""))
             group_msg = f"🗑 **Отмена платежа**\n{executor_name} отменил(а) платеж:\n{last_pay['name']} | {last_pay['amount']}"
             await bot.send_message(
                 chat_id_int,
@@ -3196,6 +3385,123 @@ async def callback_kw_cancel(callback: types.CallbackQuery):
             pass
 
 
+async def _prompt_transfer_date(
+    target_message,
+    user_id: int,
+    customer_id: int,
+    payer_name: str,
+    customer_name: str,
+    amount_int: int,
+    method_raw: str,
+    response_text: str,
+    lang: str,
+    edit_existing: bool = False,
+):
+    """Ask user for transfer date (only for card transfers 'c')."""
+    tz = zoneinfo.ZoneInfo("Asia/Yerevan")
+    now = datetime.now(tz)
+    today_str = now.strftime("%d.%m.%Y")
+    yesterday_str = (now - timedelta(days=1)).strftime("%d.%m.%Y")
+
+    PENDING_PAYMENTS[user_id] = {
+        "state": "need_transfer_date",
+        "customer_id": customer_id,
+        "payer_name": payer_name,
+        "customer_name": customer_name,
+        "amount": amount_int,
+        "method_raw": normalize_payment_method(method_raw),
+        "response_text": response_text,
+    }
+
+    if await is_kassa_widget_enabled(await get_db_pool()):
+        card_text, card_markup = render_transfer_date_card(
+            customer_name=customer_name,
+            amount=amount_int,
+            today_str=today_str,
+            yesterday_str=yesterday_str,
+            lang=lang,
+        )
+        if edit_existing and target_message:
+            ok = await edit_card_message(API_TOKEN, target_message.chat.id, target_message.message_id, card_text, card_markup, get_http_client())
+            if ok:
+                return
+        ok = await send_card_message(API_TOKEN, target_message.chat.id, card_text, card_markup, get_http_client())
+        if ok:
+            return
+
+    prompt_text = t(
+        "transfer_date_prompt",
+        lang,
+        name=customer_name,
+        amount=amount_int,
+        example=today_str[:5],
+        example_full=today_str,
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text=f"📅 {'Այսօր' if lang == 'hy' else 'Сегодня'} ({today_str[:5]})", callback_data="kw_tdate:today")
+    builder.button(text=f"🗓 {'Երեկ' if lang == 'hy' else 'Вчера'} ({yesterday_str[:5]})", callback_data="kw_tdate:yesterday")
+    builder.button(text="❌ Չեղարկել" if lang == "hy" else "❌ Отмена", callback_data="kw_cancel")
+    builder.adjust(2, 1)
+    if edit_existing and target_message:
+        try:
+            await target_message.edit_text(prompt_text, parse_mode="Markdown", reply_markup=builder.as_markup())
+            return
+        except Exception:
+            pass
+    await target_message.answer(prompt_text, parse_mode="Markdown", reply_markup=builder.as_markup())
+
+
+@dp.callback_query(F.data.startswith("kw_tdate:"))
+async def callback_kw_transfer_date(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    await ensure_db()
+    lang = await get_user_language(user_id)
+    loc = await get_user_location(user_id)
+
+    if user_id in PROCESSING_USERS:
+        await callback.answer()
+        return
+
+    pending = PENDING_PAYMENTS.get(user_id)
+    if not pending or pending.get("state") != "need_transfer_date":
+        await callback.answer("❌ Сессия устарела" if lang != "hy" else "❌ Սեսիան ավարտվել է", show_alert=True)
+        return
+
+    choice = callback.data.split(":", 1)[1]
+    tz = zoneinfo.ZoneInfo("Asia/Yerevan")
+    now = datetime.now(tz)
+    if choice == "yesterday":
+        selected_date = (now - timedelta(days=1)).strftime("%d.%m.%Y")
+    else:
+        selected_date = now.strftime("%d.%m.%Y")
+
+    await callback.answer(f"📅 {selected_date}")
+    PENDING_PAYMENTS.pop(user_id, None)
+    PROCESSING_USERS.add(user_id)
+    try:
+        processing_msg = None
+        if callback.message:
+            try:
+                processing_msg = await callback.message.edit_text(t("payment_processing", lang))
+            except Exception:
+                processing_msg = await callback.message.answer(t("payment_processing", lang))
+        await _execute_payment(
+            callback.message,
+            pending["customer_id"],
+            pending["payer_name"],
+            pending["customer_name"],
+            pending["amount"],
+            pending["method_raw"],
+            pending["response_text"],
+            loc,
+            lang,
+            processing_msg,
+            payment_date=selected_date,
+        )
+    finally:
+        PROCESSING_USERS.discard(user_id)
+
+
 @dp.callback_query(F.data.startswith("kw_sel:"))
 async def callback_kw_select_candidate(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -3254,13 +3560,19 @@ async def callback_kw_select_candidate(callback: types.CallbackQuery):
     PENDING_PAYMENTS.pop(user_id, None)
     PROCESSING_USERS.add(user_id)
     try:
+        payer_name = customer.get("legal_name") or customer_name
+        if normalize_payment_method(pending["method_raw"]) == 'c':
+            await _prompt_transfer_date(
+                callback.message, user_id, customer_id, payer_name, customer_name,
+                pending["amount"], pending["method_raw"], pending["response_text"], lang, edit_existing=True
+            )
+            return
         processing_msg = None
         if callback.message:
             try:
                 processing_msg = await callback.message.edit_text(t("payment_processing", lang))
             except Exception:
                 processing_msg = await callback.message.answer(t("payment_processing", lang))
-        payer_name = customer.get("legal_name") or customer_name
         await _execute_payment(
             callback.message,
             customer_id,
@@ -3386,12 +3698,17 @@ async def callback_confirm_prefix(callback: types.CallbackQuery):
         try:
             customer = pending['customer']
             await callback.message.edit_text(callback.message.text + "\n\n✅ " + ("Հաստատված է" if lang=='hy' else "Подтверждено"))
-            processing_msg = await callback.message.answer(t("payment_processing", lang))
             original_name = customer.get('name', '')
             new_name = apply_crm_prefix(original_name, loc['crm_prefix'])
             await update_alfacrm_customer_name(customer['id'], new_name)
             payer_name = customer.get('legal_name') or new_name
-            
+            if normalize_payment_method(pending['method_raw']) == 'c':
+                await _prompt_transfer_date(
+                    callback.message, user_id, customer['id'], payer_name, new_name,
+                    pending['amount'], pending['method_raw'], pending['response_text'], lang, edit_existing=False
+                )
+                return
+            processing_msg = await callback.message.answer(t("payment_processing", lang))
             await _execute_payment(callback.message, customer['id'], payer_name, new_name, pending['amount'], pending['method_raw'], pending['response_text'], loc, lang, processing_msg)
         finally:
             PROCESSING_USERS.discard(user_id)
@@ -3457,29 +3774,39 @@ async def cmd_sendupdate(message: types.Message):
         return
         
     ru_text = (
-        "⚡️ <b>Обновление бота v3.1.0: новая Касса и Платежи!</b>\n\n"
-        "Мы полностью обновили работу с платежами, расходами и сверкой кассы:\n\n"
-        "1️⃣ <b>Команда <code>/kassa</code> и приложение Кассы (Mini App):</b> Отправьте <code>/kassa</code> и нажмите <b>✨ Открыть кассу</b> — прямо внутри Telegram откроется удобное окно, где можно:\n"
-        "• Найти ученика в Alfa CRM по имени или ID с живым поиском\n"
-        "• Провести оплату (наличные <code>n</code> / терминал <code>b.n</code>) в пару нажатий\n"
-        "• Записать расход (<code>/rc</code>) и сверить кассу с таблицей ДДС (<code>/check</code>)\n\n"
-        "2️⃣ <b>Удобные карточки и кнопки прямо в чате:</b>\n"
-        "• При совпадении нескольких однофамильцев больше не нужно вводить номер вручную — выбирайте нужного ученика <b>кнопкой в 1 клик</b>\n"
-        "• После проведения оплаты бот присылает наглядный чек с кнопкой <b>🗑 Отменить платёж</b> прямо под сообщением (вместо ввода <code>/undo</code>)\n"
-        "• Обычный текстовый ввод платежей (<code>Aram Grigoryan 50000 n</code>) по-прежнему работает как раньше!\n\n"
+        "⚡️ <b>Обновление бота v4.0.0: «Перевод на карту»!</b>\n\n"
+        "Мы добавили новый способ оплаты — <b>Перевод на карту</b> — в бот и в приложение Кассы (Mini App):\n\n"
+        "1️⃣ <b>Новый маркер оплаты в чате:</b>\n"
+        "• Напишите платёж как обычно, указав в конце букву <code>c</code> (также поддерживаются <code>с</code> и <code>ց</code> в любом регистре):\n"
+        "  <i>Пример:</i> <code>Aram Grigoryan 50000 c</code>\n"
+        "• Оплаты наличными (<code>n</code>) и через терминал (<code>b.n</code>) работают как раньше — без лишних шагов.\n\n"
+        "2️⃣ <b>Указание даты перевода:</b>\n"
+        "• Только при оплате <b>переводом на карту</b> бот дополнительно попросит дату перевода.\n"
+        "• Можно выбрать кнопку <b>📅 Сегодня</b> / <b>🗓 Вчера</b> или ввести дату вручную в формате <code>ДД.ММ</code> или <code>ДД.ММ.ГГГГ</code>.\n"
+        "• Именно эта дата запишется в <b>Alfa CRM</b> (счёт «На карту») и в таблицу <b>ДДС</b> (безналичный приход с пометкой «Перевод на карту»).\n\n"
+        "3️⃣ <b>Отдельный топик для переводов:</b>\n"
+        "• Уведомления о переводах на карту (с датой перевода, именем, суммой и типом оплаты) теперь автоматически отправляются в отдельный топик переводов в группе.\n\n"
+        "4️⃣ <b>Обновление Mini App (<code>/kassa</code>):</b>\n"
+        "• В форме оплаты появилась кнопка <b>📲 Перевод на карту (c)</b>.\n"
+        "• Поле выбора даты с кнопками <b>Сегодня / Вчера</b> появляется автоматически только при выборе этого способа оплаты.\n\n"
         "<i>Если заметите какие-либо проблемы, сразу сообщайте нашему любимому Араму. Приятной работы!</i>"
     )
     hy_text = (
-        "⚡️ <b>Բոտի թարմացում v3.1.0․ նոր Դրամարկղ և Վճարումներ</b>\n\n"
-        "Մենք ամբողջությամբ թարմացրել ենք վճարումների, ծախսերի և դրամարկղի ստուգման համակարգը.\n\n"
-        "1️⃣ <b><code>/kassa</code> հրաման և Դրամարկղի հավելված (Mini App).</b> Գրեք <code>/kassa</code> և սեղմեք <b>✨ Բացել դրամարկղը</b> — Telegram-ի ներսում կբացվի հարմար պատուհան, որտեղ կարող եք՝\n"
-        "• Արագ գտնել աշակերտին Alfa CRM-ում՝ անունով կամ ID-ով\n"
-        "• Գրանցել վճարում (կանխիկ <code>n</code> / տերմինալ <code>b.n</code>) մի քանի հպումով\n"
-        "• Գրանցել ծախս (<code>/rc</code>) և ստուգել դրամարկղը ԴԴՍ աղյուսակի հետ (<code>/check</code>)\n\n"
-        "2️⃣ <b>Հարմար քարտեր և կոճակներ հենց չատում.</b>\n"
-        "• Մի քանի համանուն աշակերտների դեպքում այլևս պետք չէ համարը ձեռքով գրել — ընտրեք ճիշտ աշակերտին <b>մեկ կոճակով</b>\n"
-        "• Վճարումից հետո բոտն ուղարկում է գեղեցիկ անդորրագիր՝ <b>🗑 Չեղարկել վճարումը</b> կոճակով հենց հաղորդագրության տակ (առանց <code>/undo</code> գրելու)\n"
-        "• Տեքստով արագ վճարումը (<code>Aram Grigoryan 50000 n</code>) շարունակում է աշխատել ինչպես նախկինում:\n\n"
+        "⚡️ <b>Բոտի թարմացում v4.0.0․ «Քարտային փոխանցում»</b>\n\n"
+        "Ավելացրել ենք վճարման նոր եղանակ՝ <b>Քարտային փոխանցում (Перевод на карту)</b>՝ բոտում և Դրամարկղի հավելվածում (Mini App).\n\n"
+        "1️⃣ <b>Վճարման նոր նշան չատում.</b>\n"
+        "• Գրեք վճարումը սովորական ձևաչափով՝ վերջում նշելով <code>c</code> տառը (ընդունվում են նաև <code>ց</code> և <code>с</code> ցանկացած ռեգիստրով).\n"
+        "  <i>Օրինակ՝</i> <code>Aram Grigoryan 50000 c</code>\n"
+        "• Կանխիկ (<code>n</code>) և տերմինալով (<code>b.n</code>) վճարումներն աշխատում են ինչպես նախկինում՝ առանց լրացուցիչ քայլերի:\n\n"
+        "2️⃣ <b>Փոխանցման ամսաթվի նշում.</b>\n"
+        "• Միայն <b>քարտային փոխանցման</b> դեպքում բոտը լրացուցիչ կհարցնի փոխանցման ամսաթիվը:\n"
+        "• Կարող եք ընտրել <b>📅 Այսօր</b> / <b>🗓 Երեկ</b> կոճակները կամ գրել ամսաթիվը ձեռքով՝ <code>ՕՕ.ԱԱ</code> կամ <code>ՕՕ.ԱԱ.ՏՏՏՏ</code> ձևաչափով:\n"
+        "• Հենց այդ ամսաթվով վճարումը կգրանցվի <b>Alfa CRM</b>-ում («На карту» հաշվին) և <b>ԴԴՍ</b> աղյուսակում (անկանխիկ մուտք՝ «Перевод на карту» նշումով):\n\n"
+        "3️⃣ <b>Առանձին թեմա փոխանցումների համար.</b>\n"
+        "• Քարտային փոխանցումների ծանուցումները (ամսաթվով, անունով, գումարով և եղանակով) այժմ ավտոմատ ուղարկվում են խմբի առանձին փոխանցումների թեմա (topic):\n\n"
+        "4️⃣ <b>Mini App-ի թարմացում (<code>/kassa</code>).</b>\n"
+        "• Վճարման ձևում ավելացել է <b>📲 Քարտային փոխանցում (c)</b> կոճակը:\n"
+        "• Ամսաթվի ընտրության դաշտը՝ <b>Այսօր / Երեկ</b> կոճակներով, բացվում է ավտոմատ՝ միայն այս եղանակն ընտրելիս:\n\n"
         "<i>Եթե նկատեք որևէ խնդիր, անմիջապես տեղեկացրեք մեր բոլորի կողմից սիրելի Արամին։ Բարի աշխատանք։</i>"
     )
     
@@ -3733,27 +4060,68 @@ async def process_payment(message: types.Message):
         parts = text.split()
         is_valid_payment_cmd = False
         if len(parts) >= 3:
-            payment_method_raw = parts[-1].lower()
+            payment_method_raw = normalize_payment_method(parts[-1])
             payment_sum = parts[-2]
             clean_sum = payment_sum.replace('.', '').replace(',', '')
             if payment_method_raw in PAYMENT_METHODS and clean_sum.isdigit():
                 is_valid_payment_cmd = True
 
         if not is_valid_payment_cmd:
-            # User is replying with link or ID for pending payment, or confirming prefix/selection
+            # User is replying with link or ID for pending payment, or confirming prefix/selection/date
             if user_id in PENDING_PAYMENTS:
                 pending = PENDING_PAYMENTS[user_id]
                 state = pending.get('state', 'need_id')
                 
+                if state == 'need_transfer_date':
+                    parsed_date = parse_transfer_date(text)
+                    if not parsed_date:
+                        tz = zoneinfo.ZoneInfo("Asia/Yerevan")
+                        now_dt = datetime.now(tz)
+                        today_str = now_dt.strftime("%d.%m.%Y")
+                        yesterday_str = (now_dt - timedelta(days=1)).strftime("%d.%m.%Y")
+                        builder = InlineKeyboardBuilder()
+                        builder.button(text=f"📅 {'Այսօր' if lang == 'hy' else 'Сегодня'} ({today_str[:5]})", callback_data="kw_tdate:today")
+                        builder.button(text=f"🗓 {'Երեկ' if lang == 'hy' else 'Вчера'} ({yesterday_str[:5]})", callback_data="kw_tdate:yesterday")
+                        builder.button(text="❌ Չեղարկել" if lang == "hy" else "❌ Отмена", callback_data="kw_cancel")
+                        builder.adjust(2, 1)
+                        await message.answer(
+                            t("transfer_date_invalid", lang, example=today_str[:5], example_full=today_str),
+                            parse_mode="Markdown",
+                            reply_markup=builder.as_markup(),
+                        )
+                        return
+                    PENDING_PAYMENTS.pop(user_id, None)
+                    processing_msg = await message.answer(t("payment_processing", lang))
+                    await _execute_payment(
+                        message,
+                        pending['customer_id'],
+                        pending['payer_name'],
+                        pending['customer_name'],
+                        pending['amount'],
+                        pending['method_raw'],
+                        pending['response_text'],
+                        loc,
+                        lang,
+                        processing_msg,
+                        payment_date=parsed_date,
+                    )
+                    return
+
                 if state == 'confirm_prefix':
                     ans = text.strip().lower()
                     if ans in ['да', 'yes', 'ayo', 'այո', 'иа', '1', '+']:
                         PENDING_PAYMENTS.pop(user_id, None)
                         customer = pending['customer']
-                        processing_msg = await message.answer(t("payment_processing", lang))
                         new_name = apply_crm_prefix(customer.get('name', ''), loc['crm_prefix'])
                         await update_alfacrm_customer_name(customer['id'], new_name)
                         payer_name = customer.get('legal_name') or new_name
+                        if normalize_payment_method(pending['method_raw']) == 'c':
+                            await _prompt_transfer_date(
+                                message, user_id, customer['id'], payer_name, new_name,
+                                pending['amount'], pending['method_raw'], pending['response_text'], lang, edit_existing=False
+                            )
+                            return
+                        processing_msg = await message.answer(t("payment_processing", lang))
                         await _execute_payment(message, customer['id'], payer_name, new_name, pending['amount'], pending['method_raw'], pending['response_text'], loc, lang, processing_msg)
                         return
                     elif ans in ['нет', 'no', 'voch', 'ոչ', '0', '-']:
@@ -3800,8 +4168,14 @@ async def process_payment(message: types.Message):
                                 return
                             else:
                                 PENDING_PAYMENTS.pop(user_id, None)
-                                processing_msg = await message.answer(t("payment_processing", lang))
                                 payer_name = customer.get("legal_name") or customer_name
+                                if normalize_payment_method(pending['method_raw']) == 'c':
+                                    await _prompt_transfer_date(
+                                        message, user_id, customer_id, payer_name, customer_name,
+                                        pending['amount'], pending['method_raw'], pending['response_text'], lang, edit_existing=False
+                                    )
+                                    return
+                                processing_msg = await message.answer(t("payment_processing", lang))
                                 await _execute_payment(message, customer_id, payer_name, customer_name, pending['amount'], pending['method_raw'], pending['response_text'], loc, lang, processing_msg)
                                 return
                         else:
@@ -3822,6 +4196,13 @@ async def process_payment(message: types.Message):
                     PENDING_PAYMENTS.pop(user_id, None)
                     payer_name = customer.get("legal_name") or customer.get("name", t("unknown", lang))
                     customer_name = customer.get("name", t("unknown", lang))
+                    if normalize_payment_method(pending['method_raw']) == 'c':
+                        await processing_msg.delete()
+                        await _prompt_transfer_date(
+                            message, user_id, customer_id, payer_name, customer_name,
+                            pending['amount'], pending['method_raw'], pending['response_text'], lang, edit_existing=False
+                        )
+                        return
                     await _execute_payment(message, customer_id, payer_name, customer_name, pending['amount'], pending['method_raw'], pending['response_text'], loc, lang, processing_msg)
                     return
                 else:
@@ -3922,6 +4303,13 @@ async def process_payment(message: types.Message):
             return
             
         payer_name = customer.get("legal_name") or customer_name
+        if payment_method_raw == 'c':
+            await processing_msg.delete()
+            await _prompt_transfer_date(
+                message, user_id, customer_id, payer_name, customer_name,
+                amount_int, payment_method_raw, response_text, lang, edit_existing=False
+            )
+            return
         await _execute_payment(message, customer_id, payer_name, customer_name, amount_int, payment_method_raw, response_text, loc, lang, processing_msg)
     finally:
         PROCESSING_USERS.discard(user_id)
@@ -4319,9 +4707,16 @@ async def api_webapp_kassa_pay(request: Request):
     except (TypeError, ValueError):
         return JSONResponse({"detail": "Неверные параметры ученика или суммы"}, status_code=400)
 
-    method_raw = str(body.get("method") or "n").strip().lower()
+    method_raw = normalize_payment_method(body.get("method") or "n")
     if method_raw not in PAYMENT_METHODS or amount_int <= 0:
         return JSONResponse({"detail": "Неверная сумма или способ оплаты"}, status_code=400)
+
+    payment_date = None
+    if method_raw == 'c':
+        raw_date = str(body.get("payment_date") or "").strip()
+        payment_date = parse_transfer_date(raw_date)
+        if not payment_date:
+            return JSONResponse({"detail": "Укажите корректную дату перевода (ДД.ММ или ДД.ММ.ГГГГ)"}, status_code=400)
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
     lang = await get_user_language(user_id)
@@ -4340,55 +4735,31 @@ async def api_webapp_kassa_pay(request: Request):
             await update_alfacrm_customer_name(customer_id, customer_name)
 
         payer_name = customer.get("legal_name") or customer_name
-        response_text = f"Платеж обработал(а): {executor_name}\n{customer_name} | {amount_int} | {method_label}"
-        dedup_key = f"{customer_id}:{amount_int}:{method_raw}"
+        result = await record_payment_core(
+            state_owner_id=user_id,
+            executor_name=executor_name,
+            customer_id=customer_id,
+            payer_name=payer_name,
+            customer_name=customer_name,
+            amount_int=amount_int,
+            payment_method_raw=method_raw,
+            loc=loc,
+            payment_date=payment_date,
+            bot_instance=bot,
+        )
 
-        existing = await _get_recent_payment(dedup_key)
-        if existing and existing.get("status") in ("processing", "completed"):
+        st = result["status"]
+        if st in ("duplicate_processing", "duplicate_completed"):
             return JSONResponse({"detail": "Этот платёж уже был только что проведён (защита от дубля)"}, status_code=409)
+        if st == "crm_error":
+            return JSONResponse({"detail": f"Ошибка Alfa CRM: {result['error']}"}, status_code=502)
 
-        await _save_recent_payment(dedup_key, customer_id, amount_int, method_raw, "processing", response_text=response_text)
-        success, error_msg_or_id = await asyncio.shield(
-            create_alfacrm_payment(customer_id, amount_int, method_raw, payer_name, location_config=loc)
-        )
-        if not success:
-            await _delete_recent_payment(dedup_key=dedup_key)
-            return JSONResponse({"detail": f"Ошибка Alfa CRM: {error_msg_or_id}"}, status_code=502)
+        sheet_success = result["sheet_ok"]
+        sheet_err = result["sheet_err"]
+        effective_date = result["effective_date"]
+        receipt_date = effective_date if method_raw == 'c' else None
 
-        tz = zoneinfo.ZoneInfo("Asia/Yerevan")
-        date_str = datetime.now(tz).strftime("%d.%m.%Y")
-        sheet_success, sheet_err = await asyncio.shield(
-            append_payment_to_sheet(date_str, customer_name, amount_int, method_raw, tab_name=loc.get("sheets_tab"))
-        )
-
-        row_idx = None
-        if sheet_success:
-            row_match = re.search(r"row (\d+)", str(sheet_err))
-            if row_match:
-                row_idx = int(row_match.group(1))
-        else:
-            response_text += f"\n\n⚠️ Внимание: В Alfa CRM записано, но в ДДС ошибка: {sheet_err}"
-
-        await _save_recent_payment(
-            dedup_key, customer_id, amount_int, method_raw, "completed",
-            pay_id=str(error_msg_or_id), sheet_row=row_idx, tab_name=loc.get("sheets_tab"), response_text=response_text
-        )
-
-        last_pay_obj = {
-            "pay_id": str(error_msg_or_id),
-            "amount": amount_int,
-            "name": customer_name,
-            "method_label": method_label,
-            "executor_name": executor_name,
-            "loc_code": loc["code"],
-            "loc_name": loc["name"],
-            "sheet_row": row_idx,
-            "tab_name": loc.get("sheets_tab"),
-            "dedup_key": dedup_key,
-        }
-        LAST_PAYMENTS[user_id] = last_pay_obj
-
-        # Send receipt card to user's private chat & notify group
+        # Send receipt card to user's private chat
         try:
             webapp_url = get_kassa_webapp_url(loc["code"])
             card_text, card_markup = render_payment_receipt_card(
@@ -4400,26 +4771,20 @@ async def api_webapp_kassa_pay(request: Request):
                 lang=lang,
                 sheet_warning=("" if sheet_success else str(sheet_err)),
                 webapp_url=webapp_url,
+                payment_date=receipt_date,
             )
             await send_card_message(API_TOKEN, user_id, card_text, card_markup, get_http_client())
         except Exception as e:
             print(f"api_webapp_kassa_pay private receipt error: {e}")
-
-        if GROUP_CHAT_ID and bot:
-            try:
-                chat_id_int = int(GROUP_CHAT_ID)
-                thread_id_int = int(TOPIC_THREAD_ID) if TOPIC_THREAD_ID and TOPIC_THREAD_ID.strip() != "None" else None
-                await bot.send_message(chat_id_int, response_text, message_thread_id=thread_id_int)
-            except Exception as e:
-                print(f"api_webapp_kassa_pay group notify error: {e}")
 
         return {
             "ok": True,
             "customer_name": customer_name,
             "amount": amount_int,
             "method_label": method_label,
+            "payment_date": receipt_date,
             "sheet_ok": sheet_success,
-            "last_payment": {"pay_id": str(error_msg_or_id), "name": customer_name, "amount": amount_int},
+            "last_payment": {"pay_id": result["pay_id"], "name": customer_name, "amount": amount_int},
         }
     finally:
         PROCESSING_USERS.discard(user_id)
