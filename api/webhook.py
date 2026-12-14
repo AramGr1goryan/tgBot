@@ -203,6 +203,7 @@ db_initialized = False
 BANNED_USERS = set()
 EXECUTORS = {}
 EXECUTOR_ROLES = {}
+AUTHORIZED_EXECUTORS: set[int] = set()
 KNOWN_USERS = set()
 PENDING_PAYMENTS = {}
 LAST_PAYMENTS = {}
@@ -1028,7 +1029,7 @@ async def fetch_probation_lessons():
     return _parse_lessons(all_items, tz)
 
 async def ensure_db():
-    global db_initialized, BANNED_USERS
+    global db_initialized, BANNED_USERS, AUTHORIZED_EXECUTORS
     if db_initialized or not POSTGRES_URL:
         return
     pool = await get_db_pool()
@@ -1054,6 +1055,8 @@ async def ensure_db():
                          (user_id BIGINT PRIMARY KEY)''')
             await conn.execute('''CREATE TABLE IF NOT EXISTS executors
                          (user_id BIGINT PRIMARY KEY, name TEXT)''')
+            await conn.execute('''CREATE TABLE IF NOT EXISTS authorized_executors
+                         (user_id BIGINT PRIMARY KEY, granted_by BIGINT NOT NULL, granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
             try:
                 await conn.execute("ALTER TABLE executors ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'manager'")
             except Exception as e:
@@ -1064,6 +1067,18 @@ async def ensure_db():
                          user_id         BIGINT PRIMARY KEY,
                          active_location TEXT   NOT NULL DEFAULT 'GN',
                          language        TEXT   NOT NULL DEFAULT 'hy')''')
+            await conn.execute('''CREATE TABLE IF NOT EXISTS user_allowed_locations (
+                         user_id BIGINT NOT NULL,
+                         location_code TEXT NOT NULL,
+                         PRIMARY KEY (user_id, location_code))''')
+            await conn.execute('''CREATE TABLE IF NOT EXISTS completed_tasks (
+                         task_id INTEGER PRIMARY KEY,
+                         description TEXT NOT NULL,
+                         priority TEXT NOT NULL DEFAULT 'N',
+                         location TEXT NOT NULL,
+                         completed_by BIGINT,
+                         completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
+            await conn.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()")
             await conn.execute('''CREATE TABLE IF NOT EXISTS recent_payments (
                          dedup_key     TEXT PRIMARY KEY,
                          customer_id   BIGINT,
@@ -1075,9 +1090,37 @@ async def ensure_db():
                          tab_name      TEXT,
                          response_text TEXT,
                          created_at    DOUBLE PRECISION)''')
+            for col, typ in (("owner_id", "BIGINT"), ("location_code", "TEXT"), ("executor_name", "TEXT"), ("customer_name", "TEXT"), ("method_label", "TEXT"), ("undone_at", "TIMESTAMPTZ")):
+                await conn.execute(f"ALTER TABLE recent_payments ADD COLUMN IF NOT EXISTS {col} {typ}")
+            await conn.execute("ALTER TABLE recent_payments ADD COLUMN IF NOT EXISTS crm_undone BOOLEAN NOT NULL DEFAULT FALSE")
+            await conn.execute("ALTER TABLE recent_payments ADD COLUMN IF NOT EXISTS sheet_undone BOOLEAN NOT NULL DEFAULT FALSE")
+            await conn.execute("ALTER TABLE recent_payments ADD COLUMN IF NOT EXISTS undo_started_at TIMESTAMPTZ")
+            await conn.execute('''CREATE TABLE IF NOT EXISTS kassa_expense_requests (
+                         request_id TEXT PRIMARY KEY,
+                         user_id BIGINT NOT NULL,
+                         location_code TEXT NOT NULL,
+                         amount INTEGER NOT NULL,
+                         reason TEXT NOT NULL,
+                         state TEXT NOT NULL DEFAULT 'processing',
+                         result JSONB,
+                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
             await conn.execute('''CREATE TABLE IF NOT EXISTS bot_settings (
                          key   TEXT PRIMARY KEY,
                          value TEXT NOT NULL)''')
+            # Backfill existing accounts once. Running this on every startup would
+            # silently restore access after an administrator revokes it.
+            access_migrated = await conn.fetchval("SELECT value FROM bot_settings WHERE key='branch_access_backfill_v1'")
+            if not access_migrated:
+                await conn.execute('''INSERT INTO user_allowed_locations(user_id, location_code)
+                             SELECT user_id, active_location FROM user_settings
+                             ON CONFLICT DO NOTHING''')
+                await conn.execute("INSERT INTO authorized_executors(user_id, granted_by) SELECT user_id, $1 FROM executors ON CONFLICT DO NOTHING", ADMIN_ID)
+                await conn.execute('''INSERT INTO user_allowed_locations(user_id, location_code)
+                             SELECT e.user_id, 'GN' FROM executors e
+                             WHERE NOT EXISTS (SELECT 1 FROM user_allowed_locations a WHERE a.user_id=e.user_id)
+                             ON CONFLICT DO NOTHING''')
+                await conn.execute("INSERT INTO bot_settings(key,value) VALUES('branch_access_backfill_v1','done') ON CONFLICT(key) DO NOTHING")
+            await conn.execute("INSERT INTO authorized_executors(user_id, granted_by) VALUES($1,$1) ON CONFLICT DO NOTHING", ADMIN_ID)
                          
             rows = await conn.fetch("SELECT user_id FROM banned_users")
             BANNED_USERS = {row['user_id'] for row in rows}
@@ -1086,6 +1129,8 @@ async def ensure_db():
             for row in exec_rows:
                 EXECUTORS[row['user_id']] = row['name']
                 EXECUTOR_ROLES[row['user_id']] = row['role'] or 'manager'
+            authorized_rows = await conn.fetch("SELECT user_id FROM authorized_executors")
+            AUTHORIZED_EXECUTORS = {row["user_id"] for row in authorized_rows}
                 
             known_rows = await conn.fetch("SELECT user_id FROM all_users")
             for row in known_rows:
@@ -1125,24 +1170,35 @@ async def get_tasks(location: str = 'GN'):
             location,
         )
 
-async def update_task_priority(task_id: int, priority: str) -> bool:
+async def update_task_priority(task_id: int, priority: str, location: str = None) -> bool:
     pool = await get_db_pool()
     if not pool:
         return False
     prio = normalize_priority(priority)
     async with pool.acquire() as conn:
-        res = await conn.execute("UPDATE tasks SET priority = $1 WHERE id = $2", prio, task_id)
+        if location:
+            res = await conn.execute("UPDATE tasks SET priority = $1 WHERE id = $2 AND location = $3", prio, task_id, location)
+        else:
+            res = await conn.execute("UPDATE tasks SET priority = $1 WHERE id = $2", prio, task_id)
         return res.endswith(" 1")
 
-async def delete_task(task_id: int):
+async def delete_task(task_id: int, location: str = None, completed_by: int = None):
     pool = await get_db_pool()
     if not pool: return None
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT description FROM tasks WHERE id = $1", task_id)
-        if row:
-            await conn.execute("DELETE FROM tasks WHERE id = $1", task_id)
+        async with conn.transaction():
+            if location:
+                row = await conn.fetchrow("SELECT id, description, COALESCE(priority, 'N') AS priority, location FROM tasks WHERE id = $1 AND location = $2 FOR UPDATE", task_id, location)
+            else:
+                row = await conn.fetchrow("SELECT id, description, COALESCE(priority, 'N') AS priority, location FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+            if not row:
+                return None
+            await conn.execute("INSERT INTO completed_tasks(task_id, description, priority, location, completed_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(task_id) DO UPDATE SET description=EXCLUDED.description, priority=EXCLUDED.priority, location=EXCLUDED.location, completed_by=EXCLUDED.completed_by, completed_at=NOW()", row['id'], row['description'], row['priority'], row['location'], completed_by)
+            if location:
+                await conn.execute("DELETE FROM tasks WHERE id = $1 AND location = $2", task_id, location)
+            else:
+                await conn.execute("DELETE FROM tasks WHERE id = $1", task_id)
             return row['description']
-    return None
 
 # ─────────────────────── User Settings ───────────────────────
 
@@ -1166,6 +1222,31 @@ async def get_user_location(user_id: int) -> dict:
     """Returns the active location config dict for a user. Defaults to GN."""
     code = USER_SETTINGS.get(user_id, {}).get("location", DEFAULT_LOCATION)
     return get_location(code) or get_location(DEFAULT_LOCATION)
+
+async def get_allowed_locations(user_id: int) -> set[str]:
+    if user_id == ADMIN_ID:
+        return set(LOCATIONS)
+    pool = await get_db_pool()
+    if pool:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT location_code FROM user_allowed_locations WHERE user_id=$1", user_id)
+        return {r["location_code"] for r in rows}
+    return set()
+
+async def allow_user_location(user_id: int, code: str, allowed: bool = True) -> None:
+    pool = await get_db_pool()
+    if not pool:
+        raise RuntimeError("Database is unavailable")
+    async with pool.acquire() as conn:
+        if allowed:
+            await conn.execute("INSERT INTO user_allowed_locations(user_id, location_code) VALUES($1,$2) ON CONFLICT DO NOTHING", user_id, code)
+        else:
+            await conn.execute("DELETE FROM user_allowed_locations WHERE user_id=$1 AND location_code=$2", user_id, code)
+
+async def user_can_access_location(user_id: int, code: Optional[str] = None) -> bool:
+    allowed = await get_allowed_locations(user_id)
+    target = code or (await get_user_location(user_id))["code"]
+    return target in allowed
 
 async def set_user_location(user_id: int, code: str) -> None:
     """Persist active location for user in DB and cache."""
@@ -1237,6 +1318,9 @@ async def cmd_addprob(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
     loc  = await get_user_location(message.from_user.id)
+    if not await user_can_access_location(message.from_user.id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору." if lang != "hy" else "Դուք մուտք չունեք այս մասնաճյուղ։ Դիմեք ադմինիստրատորին։")
+        return
 
     cmd_parts = message.text.split()
     if len(cmd_parts) != 5:
@@ -1310,6 +1394,9 @@ async def cmd_addprobk(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
     loc = await get_user_location(message.from_user.id)
+    if "K" not in await get_allowed_locations(message.from_user.id):
+        await message.answer("Нет доступа к филиалу Komitas. Обратитесь к администратору." if lang != "hy" else "Դուք մուտք չունեք Կոմիտասի մասնաճյուղ։ Դիմեք ադմինիստրատորին։")
+        return
         
     parts = message.text.split()
     if len(parts) != 5:
@@ -1367,6 +1454,9 @@ async def cmd_addprobk(message: types.Message):
 async def cmd_start(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in AUTHORIZED_EXECUTORS:
+        await message.answer(f"Доступ ещё не выдан. Передайте администратору ваш Telegram ID: <code>{message.from_user.id}</code>.", parse_mode="HTML")
+        return
     await message.answer(
         t("start_msg", lang),
         reply_markup=ForceReply(selective=True)
@@ -1382,6 +1472,9 @@ async def process_name_registration(message: types.Message):
     name = message.text.strip()
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in AUTHORIZED_EXECUTORS:
+        await message.answer(f"Доступ ещё не выдан. Передайте администратору ваш Telegram ID: <code>{message.from_user.id}</code>.", parse_mode="HTML")
+        return
     
     # Проверка на то, что имя написано русскими буквами
     if not re.match(r'^[А-Яа-яЁё\s]+$', name):
@@ -1437,6 +1530,9 @@ async def cmd_branch(message: types.Message):
                 parse_mode="Markdown"
             )
             return
+        if code not in await get_allowed_locations(message.from_user.id):
+            await message.answer("У вас нет доступа к этому филиалу. Обратитесь к администратору.")
+            return
         await set_user_location(message.from_user.id, code)
         loc_cfg = get_location(code)
         await message.answer(
@@ -1449,6 +1545,8 @@ async def cmd_branch(message: types.Message):
     loc_cfg = await get_user_location(message.from_user.id)
     builder = InlineKeyboardBuilder()
     for code, cfg in LOCATIONS.items():
+        if code not in await get_allowed_locations(message.from_user.id):
+            continue
         label = f"{'✅ ' if code == loc_cfg['code'] else ''}{cfg['name']}"
         builder.button(text=label, callback_data=f"loc_{code}")
     builder.adjust(1)
@@ -1467,11 +1565,16 @@ async def callback_set_location(callback: types.CallbackQuery):
     if not loc_cfg:
         await callback.answer("❌ Unknown location", show_alert=True)
         return
+    if code not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
     await set_user_location(callback.from_user.id, code)
     await callback.answer(f"✅ {loc_cfg['name']}")
     # Rebuild keyboard with updated checkmark
     builder = InlineKeyboardBuilder()
     for c, cfg in LOCATIONS.items():
+        if c not in await get_allowed_locations(callback.from_user.id):
+            continue
         label = f"{'✅ ' if c == code else ''}{cfg['name']}"
         builder.button(text=label, callback_data=f"loc_{c}")
     builder.adjust(1)
@@ -1530,6 +1633,9 @@ async def cmd_kaddtask(message: types.Message):
 
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in EXECUTORS or "K" not in await get_allowed_locations(message.from_user.id):
+        await message.answer("Нет доступа к задачам этого филиала. Обратитесь к администратору.")
+        return
     priority, task_description = parse_task_input(raw_input)
     if not task_description:
         await message.answer(t("task_desc_req", lang))
@@ -1552,6 +1658,9 @@ async def cmd_kchecktasks(message: types.Message):
 
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in EXECUTORS or "K" not in await get_allowed_locations(message.from_user.id):
+        await message.answer("Нет доступа к задачам этого филиала. Обратитесь к администратору.")
+        return
     tasks = await get_tasks(location="K")
 
     if await is_tasks_widget_enabled(await get_db_pool()):
@@ -2116,6 +2225,9 @@ async def _broadcast_new_task(
 async def cmd_addtask(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in EXECUTORS:
+        await message.answer(t("unreg_user", lang))
+        return
     raw_input = message.text.replace("/addtask", "", 1).strip()
     if not raw_input:
         await message.answer(t("task_desc_req", lang))
@@ -2131,6 +2243,9 @@ async def cmd_addtask(message: types.Message):
         return
 
     loc = await get_user_location(message.from_user.id)
+    if not await user_can_access_location(message.from_user.id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     await add_task(task_description, location=loc["code"], priority=priority)
     await message.answer(f"{t('task_added', lang, loc=loc['name'])} ({priority_badge(priority)})")
 
@@ -2237,7 +2352,10 @@ async def callback_tw_complete(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    task_desc = await delete_task(task_id)
+    if callback.from_user.id not in EXECUTORS or loc_code not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
+    task_desc = await delete_task(task_id, location=loc_code, completed_by=callback.from_user.id)
     if not task_desc:
         await callback.answer(t("task_not_found_cb", lang), show_alert=True)
         await _edit_tasks_card(callback, loc_code, lang, priority_filter=flt, page=page, done_count=prev_done, initial_total=total)
@@ -2269,6 +2387,9 @@ async def callback_tw_filter(callback: types.CallbackQuery):
         await callback.answer()
         return
     loc_code = parts[1]
+    if callback.from_user.id not in EXECUTORS or loc_code not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
     flt = parts[2]
     try:
         done_count = int(parts[3])
@@ -2300,6 +2421,9 @@ async def callback_tw_page(callback: types.CallbackQuery):
     except ValueError:
         await callback.answer()
         return
+    if callback.from_user.id not in EXECUTORS or loc_code not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
     await callback.answer()
     await _edit_tasks_card(callback, loc_code, lang, priority_filter=flt, page=page, done_count=done_count, initial_total=total)
 
@@ -2323,6 +2447,9 @@ async def callback_tw_refresh(callback: types.CallbackQuery):
             return
     except ValueError:
         await callback.answer()
+        return
+    if callback.from_user.id not in EXECUTORS or loc_code not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
         return
     await callback.answer("🔄 Թարմացված է" if lang == "hy" else "🔄 Обновлено")
     await _edit_tasks_card(callback, loc_code, lang, priority_filter=flt, page=page, done_count=done_count, initial_total=total)
@@ -2398,11 +2525,17 @@ async def callback_taskswidget_toggle(callback: types.CallbackQuery):
 async def cmd_checktasks(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in EXECUTORS:
+        await message.answer(t("unreg_user", lang))
+        return
     if not POSTGRES_URL:
         await message.answer(t("no_db", lang))
         return
 
     loc = await get_user_location(message.from_user.id)
+    if not await user_can_access_location(message.from_user.id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     tasks = await get_tasks(location=loc["code"])
 
     if await is_tasks_widget_enabled(await get_db_pool()):
@@ -2432,7 +2565,10 @@ async def callback_complete_task(callback: types.CallbackQuery):
         cb_location = "GN"
         task_id     = int(raw_parts[1])
         
-    task_desc = await delete_task(task_id)
+    if callback.from_user.id not in EXECUTORS or cb_location not in await get_allowed_locations(callback.from_user.id):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
+    task_desc = await delete_task(task_id, location=cb_location, completed_by=callback.from_user.id)
     if not task_desc:
         await callback.answer(t("task_not_found_cb", lang), show_alert=True)
     else:
@@ -2478,12 +2614,19 @@ async def callback_complete_task(callback: types.CallbackQuery):
 async def cmd_complete_task_number(message: types.Message):
     await ensure_db()
     lang = await get_user_language(message.from_user.id)
+    if message.from_user.id not in EXECUTORS:
+        await message.answer(t("unreg_user", lang))
+        return
     match = re.match(r'(?i)^/task(\d+)$', message.text)
     if not match:
         return
     task_id = int(match.group(1))
     
-    task_desc = await delete_task(task_id)
+    loc = await get_user_location(message.from_user.id)
+    if not await user_can_access_location(message.from_user.id, loc["code"]):
+        await message.answer(t("task_not_found_cmd", lang, n=task_id))
+        return
+    task_desc = await delete_task(task_id, location=loc["code"], completed_by=message.from_user.id)
     if not task_desc:
         await message.answer(t("task_not_found_cmd", lang, n=task_id))
         return
@@ -2988,7 +3131,7 @@ async def _get_recent_payment(dedup_key: str) -> dict | None:
     mem = RECENT_PAYMENTS.get(dedup_key)
     if mem:
         age = now - mem.get("created_at", 0)
-        if (mem.get("status") == "processing" and age < 30) or (mem.get("status") == "completed" and age < 120):
+        if not mem.get("undone_at") and (mem.get("status") in ("undoing", "undo_partial") or (mem.get("status") == "processing" and age < 30) or (mem.get("status") == "completed" and age < 120)):
             return mem
     pool = await get_db_pool()
     if pool:
@@ -2997,7 +3140,7 @@ async def _get_recent_payment(dedup_key: str) -> dict | None:
                 row = await conn.fetchrow("SELECT * FROM recent_payments WHERE dedup_key = $1", dedup_key)
                 if row:
                     age = now - (row["created_at"] or 0)
-                    if (row["status"] == "processing" and age < 30) or (row["status"] == "completed" and age < 120):
+                    if not row["undone_at"] and (row["status"] in ("undoing", "undo_partial") or (row["status"] == "processing" and age < 30) or (row["status"] == "completed" and age < 120)):
                         return dict(row)
         except Exception as e:
             print(f"Error checking recent_payments: {e}")
@@ -3005,7 +3148,9 @@ async def _get_recent_payment(dedup_key: str) -> dict | None:
 
 async def _save_recent_payment(dedup_key: str, customer_id: int, amount: int, method: str,
                                status: str, pay_id: str = "", sheet_row: int = None,
-                               tab_name: str = "", response_text: str = ""):
+                               tab_name: str = "", response_text: str = "", owner_id: int = None,
+                               location_code: str = "", executor_name: str = "", customer_name: str = "",
+                               method_label: str = ""):
     now = datetime.now().timestamp()
     record = {
         "dedup_key": dedup_key,
@@ -3018,6 +3163,8 @@ async def _save_recent_payment(dedup_key: str, customer_id: int, amount: int, me
         "tab_name": tab_name,
         "response_text": response_text,
         "created_at": now,
+        "owner_id": owner_id, "location_code": location_code, "executor_name": executor_name,
+        "customer_name": customer_name, "method_label": method_label,
     }
     RECENT_PAYMENTS[dedup_key] = record
     pool = await get_db_pool()
@@ -3026,16 +3173,26 @@ async def _save_recent_payment(dedup_key: str, customer_id: int, amount: int, me
             async with pool.acquire() as conn:
                 await conn.execute(
                     """INSERT INTO recent_payments
-                       (dedup_key, customer_id, amount, method, status, pay_id, sheet_row, tab_name, response_text, created_at)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                       (dedup_key, customer_id, amount, method, status, pay_id, sheet_row, tab_name, response_text, created_at, owner_id, location_code, executor_name, customer_name, method_label)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                        ON CONFLICT (dedup_key) DO UPDATE SET
                            status = EXCLUDED.status,
                            pay_id = EXCLUDED.pay_id,
                            sheet_row = EXCLUDED.sheet_row,
                            tab_name = EXCLUDED.tab_name,
                            response_text = EXCLUDED.response_text,
-                           created_at = EXCLUDED.created_at""",
-                    dedup_key, customer_id, amount, method, status, pay_id, sheet_row, tab_name or "", response_text, now
+                           created_at = EXCLUDED.created_at,
+                           owner_id = COALESCE(EXCLUDED.owner_id, recent_payments.owner_id),
+                           location_code = COALESCE(NULLIF(EXCLUDED.location_code,''), recent_payments.location_code),
+                           executor_name = COALESCE(NULLIF(EXCLUDED.executor_name,''), recent_payments.executor_name),
+                           customer_name = COALESCE(NULLIF(EXCLUDED.customer_name,''), recent_payments.customer_name),
+                           method_label = COALESCE(NULLIF(EXCLUDED.method_label,''), recent_payments.method_label),
+                           undone_at = NULL,
+                           crm_undone = FALSE,
+                           sheet_undone = FALSE,
+                           undo_started_at = NULL""",
+                    dedup_key, customer_id, amount, method, status, pay_id, sheet_row, tab_name or "", response_text, now,
+                    owner_id, location_code or None, executor_name or None, customer_name or None, method_label or None
                 )
         except Exception as e:
             print(f"Error saving recent_payments: {e}")
@@ -3068,6 +3225,19 @@ async def _notify_payment_group(bot_instance, method_raw: str, text: str):
         print(f"Failed to send payment notification to group: {e}")
 
 
+async def _append_payment_to_sheet_serialized(date_str: str, customer_name: str, amount: int, method_raw: str,
+                                              tab_name: str, transfer_source: str):
+    pool = await get_db_pool()
+    if not pool:
+        return await append_payment_to_sheet(date_str, customer_name, amount, method_raw, tab_name=tab_name, transfer_source=transfer_source)
+    async with pool.acquire() as conn:
+        await conn.fetchval("SELECT pg_advisory_lock(hashtext($1))", tab_name or "default")
+        try:
+            return await append_payment_to_sheet(date_str, customer_name, amount, method_raw, tab_name=tab_name, transfer_source=transfer_source)
+        finally:
+            await conn.fetchval("SELECT pg_advisory_unlock(hashtext($1))", tab_name or "default")
+
+
 async def record_payment_core(
     *,
     state_owner_id: int,
@@ -3083,6 +3253,8 @@ async def record_payment_core(
     bot_instance=None,
 ) -> dict:
     """Shared payment execution logic for both Telegram bot and Mini App."""
+    if not await user_can_access_location(state_owner_id, loc.get("code", "GN")):
+        return {"status": "location_forbidden"}
     method_norm = normalize_payment_method(payment_method_raw)
     payment_method = PAYMENT_METHODS.get(method_norm, payment_method_raw)
     tz = zoneinfo.ZoneInfo("Asia/Yerevan")
@@ -3098,9 +3270,9 @@ async def record_payment_core(
         method_raw=method_norm,
         transfer_source=effective_source,
     )
-    dedup_key = f"{customer_id}:{amount_int}:{method_norm}"
+    dedup_key = f"{loc.get('code', 'GN')}:{state_owner_id}:{customer_id}:{amount_int}:{method_norm}"
     if method_norm == 'c':
-        dedup_key = f"{dedup_key}:{effective_date}"
+        dedup_key = f"{dedup_key}:{effective_date}:{effective_source.casefold()}"
 
     existing = await _get_recent_payment(dedup_key)
     if existing:
@@ -3113,9 +3285,15 @@ async def record_payment_core(
                 "amount": amount_int,
                 "name": customer_name,
                 "method_raw": method_norm,
+                "method_label": existing.get("method_label") or payment_method,
+                "executor_name": existing.get("executor_name") or executor_name,
+                "loc_code": existing.get("location_code") or loc.get("code", "GN"),
+                "loc_name": loc.get("name", ""),
                 "sheet_row": existing.get("sheet_row"),
                 "tab_name": existing.get("tab_name") or loc.get("sheets_tab"),
                 "dedup_key": dedup_key,
+                "crm_undone": bool(existing.get("crm_undone")),
+                "sheet_undone": bool(existing.get("sheet_undone")),
             }
             return {
                 "status": "duplicate_completed",
@@ -3124,7 +3302,9 @@ async def record_payment_core(
                 "dedup_key": dedup_key,
             }
 
-    await _save_recent_payment(dedup_key, customer_id, amount_int, method_norm, "processing", response_text=response_text)
+    await _save_recent_payment(dedup_key, customer_id, amount_int, method_norm, "processing", response_text=response_text,
+                               owner_id=state_owner_id, location_code=loc.get("code", "GN"), executor_name=executor_name,
+                               customer_name=customer_name, method_label=payment_method)
 
     success, error_msg_or_id = await asyncio.shield(
         create_alfacrm_payment(
@@ -3141,7 +3321,7 @@ async def record_payment_core(
         return {"status": "crm_error", "error": error_msg_or_id}
 
     sheet_success, sheet_err = await asyncio.shield(
-        append_payment_to_sheet(
+        _append_payment_to_sheet_serialized(
             effective_date,
             customer_name,
             amount_int,
@@ -3157,12 +3337,15 @@ async def record_payment_core(
         if row_match:
             row_idx = int(row_match.group(1))
     else:
-        response_text += f"\n\n⚠️ **Ուշադրություն (Внимание):** Alfa CRM-ում գրանցվել է, բայց ԴԴՍ աղյուսակում ավելացնելիս առաջացավ սխալ: Ստուգեք աղյուսակը:\nՊատճառ՝ {sheet_err}"
+        print(f"DDS payment append failed location={loc.get('code')}, payment_id={error_msg_or_id}: {sheet_err}")
+        response_text += "\n\n⚠️ Alfa CRM-ում վճարումը գրանցվեց, սակայն ԴԴՍ-ում գրառումը չի հաստատվել։ Ստուգեք աղյուսակը։ / Платёж записан в Alfa CRM, но запись в ДДС не подтверждена. Проверьте таблицу."
 
     await _save_recent_payment(
         dedup_key, customer_id, amount_int, method_norm,
         "completed", pay_id=str(error_msg_or_id), sheet_row=row_idx,
-        tab_name=loc.get("sheets_tab"), response_text=response_text
+        tab_name=loc.get("sheets_tab"), response_text=response_text,
+        owner_id=state_owner_id, location_code=loc.get("code", "GN"), executor_name=executor_name,
+        customer_name=customer_name, method_label=payment_method
     )
 
     last_pay_obj = {
@@ -3215,6 +3398,13 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
     )
 
     st = result["status"]
+    if st == "location_forbidden":
+        msg = "Нет доступа к выбранному филиалу. Платёж не проведён." if lang != "hy" else "Դուք մուտք չունեք ընտրված մասնաճյուղ։ Վճարումը չի կատարվել։"
+        if processing_msg:
+            await processing_msg.edit_text(msg)
+        else:
+            await message.answer(msg)
+        return
     if st == "duplicate_processing":
         wait_msg = (
             "⏳ Այս վճարումը արդեն մշակվում է, խնդրում ենք սպասել մի քանի վայրկյան..."
@@ -3234,10 +3424,12 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
             await message.answer(t("payment_success", lang, name=customer_name, text=saved_text))
         return
     if st == "crm_error":
+        print(f"AlfaCRM payment failed user_id={message.chat.id}: {result['error']}")
+        error_text = "Alfa CRM-ը չհաստատեց վճարումը։ Ստուգեք CRM-ում՝ կրկնելուց առաջ։" if lang == "hy" else "Alfa CRM не подтвердила платёж. Проверьте CRM перед повтором."
         if processing_msg:
-            await processing_msg.edit_text(t("payment_error", lang, msg=result["error"]))
+            await processing_msg.edit_text(error_text)
         else:
-            await message.answer(t("payment_error", lang, msg=result["error"]))
+            await message.answer(error_text)
         return
 
     payment_method = result["method_label"]
@@ -3256,7 +3448,7 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
             executor_name=executor_name,
             loc_name=loc.get("name", ""),
             lang=lang,
-            sheet_warning=("" if sheet_ok else sheet_err),
+            sheet_warning=("" if sheet_ok else ("ԴԴՍ-ում գրառումը չի հաստատվել։ Ստուգեք աղյուսակը։" if lang == "hy" else "Запись в ДДС не подтверждена. Проверьте таблицу.")),
             webapp_url=webapp_url,
             undone=False,
             payment_date=receipt_date,
@@ -3278,45 +3470,77 @@ async def _execute_payment(message, customer_id, payer_name, customer_name, amou
 
 async def _perform_undo_payment(user_id: int, fallback_full_name: str, lang: str):
     """Shared undo logic for /undo, kw_undo inline button, and Mini App /api/webapp/kassa/undo."""
-    if user_id not in LAST_PAYMENTS:
+    last_pay = LAST_PAYMENTS.get(user_id)
+    pool = await get_db_pool()
+    if not last_pay and pool:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM recent_payments WHERE owner_id=$1 AND status IN ('completed','undo_partial','undoing') AND undone_at IS NULL ORDER BY created_at DESC LIMIT 1", user_id)
+            if row:
+                last_pay = dict(row)
+                last_pay.update({"pay_id": row["pay_id"], "amount": row["amount"], "name": row["customer_name"], "method_raw": row["method"], "executor_name": row["executor_name"], "loc_code": row["location_code"], "method_label": row["method_label"], "crm_undone": row["crm_undone"], "sheet_undone": row["sheet_undone"]})
+                LAST_PAYMENTS[user_id] = last_pay
+    if not last_pay:
         msg = "Нет платежа для отмены (или он уже был отменен)." if lang != 'hy' else "Չկա վճարում չեղարկելու համար (կամ արդեն չեղարկվել է):"
         return False, msg, None
 
-    last_pay = LAST_PAYMENTS[user_id]
     pay_id = last_pay.get("pay_id")
     if not pay_id:
         msg = "Ошибка: ID платежа не найден." if lang != 'hy' else "Սխալ՝ վճարման ID-ն չի գտնվել:"
         return False, msg, None
+    if last_pay.get("loc_code") and last_pay["loc_code"] not in await get_allowed_locations(user_id):
+        return False, ("У вас больше нет доступа к филиалу этого платежа." if lang != 'hy' else "Դուք այլևս մուտք չունեք այս վճարման մասնաճյուղ։"), None
 
-    success, err = await delete_alfacrm_payment(pay_id)
+    if pool and last_pay.get("dedup_key"):
+        async with pool.acquire() as conn:
+            claimed = await conn.execute("UPDATE recent_payments SET status='undoing', undo_started_at=NOW(), owner_id=$2 WHERE dedup_key=$1 AND (owner_id=$2 OR (owner_id IS NULL AND pay_id=$3)) AND undone_at IS NULL AND (status IN ('completed','undo_partial') OR (status='undoing' AND undo_started_at < NOW() - INTERVAL '5 minutes'))", last_pay["dedup_key"], user_id, str(pay_id))
+        if not claimed.endswith(" 1"):
+            return False, ("Операция отмены уже выполняется или завершена." if lang != 'hy' else "Չեղարկումն արդեն ընթացքի մեջ է կամ ավարտվել է։"), None
+
+    success = bool(last_pay.get("crm_undone"))
+    if not success:
+        success, err = await delete_alfacrm_payment(pay_id)
+        if success:
+            last_pay["crm_undone"] = True
+            if pool and last_pay.get("dedup_key"):
+                async with pool.acquire() as conn:
+                    await conn.execute("UPDATE recent_payments SET crm_undone=TRUE WHERE dedup_key=$1 AND owner_id=$2", last_pay["dedup_key"], user_id)
 
     if success:
         text = f"✅ Платеж ({last_pay['amount']} AMD для {last_pay['name']}) успешно удален/обнулен из Alfa CRM."
         if lang == 'hy':
             text = f"✅ Վճարումը ({last_pay['amount']} AMD {last_pay['name']}-ի համար) հաջողությամբ ջնջվել/զրոյացվել է Alfa CRM-ից:"
     else:
-        text = f"⚠️ Ошибка удаления из Alfa CRM (удалите ВРУЧНУЮ!): {err}"
+        print(f"AlfaCRM undo failed payment_id={pay_id}: {err}")
+        text = "⚠️ Alfa CRM не подтвердила отмену. Не повторяйте операцию до проверки платежа."
         if lang == 'hy':
-            text = f"⚠️ Alfa CRM-ից ջնջելու սխալ (ջնջեք ՁԵՌՔՈՎ): {err}"
+            text = "⚠️ Alfa CRM-ը չհաստատեց չեղարկումը։ Կրկնելուց առաջ ստուգեք վճարումը։"
 
     sheet_row = last_pay.get("sheet_row")
     tab_name = last_pay.get("tab_name")
-    if sheet_row:
+    sheet_success = bool(last_pay.get("sheet_undone"))
+    if sheet_row and not sheet_success:
         from api.sheets import update_payment_in_sheet_to_zero
         sheet_ok, sheet_msg = await update_payment_in_sheet_to_zero(sheet_row, tab_name)
         if sheet_ok:
+            sheet_success = True
+            last_pay["sheet_undone"] = True
+            if pool and last_pay.get("dedup_key"):
+                async with pool.acquire() as conn:
+                    await conn.execute("UPDATE recent_payments SET sheet_undone=TRUE WHERE dedup_key=$1 AND owner_id=$2", last_pay["dedup_key"], user_id)
             text += "\n✅ В Google-таблице (ДДС) платеж обнулен." if lang != 'hy' else "\n✅ ԴԴՍ Google-աղյուսակում վճարումը զրոյացվել է:"
         else:
-            text += f"\n⚠️ Ошибка обнуления в ДДС (нужно вручную): {sheet_msg}" if lang != 'hy' else f"\n⚠️ ԴԴՍ աղյուսակում զրոյացման սխալ (ջնջեք ձեռքով): {sheet_msg}"
-    else:
+            print(f"DDS undo failed payment_id={pay_id}: {sheet_msg}")
+            text += "\n⚠️ ДДС не подтвердил отмену. Проверьте строку вручную." if lang != 'hy' else "\n⚠️ ԴԴՍ-ը չհաստատեց չեղարկումը։ Ձեռքով ստուգեք տողը։"
+    elif not sheet_row and not sheet_success:
         text += "\n⚠️ В Google-таблице (ДДС) платеж нужно удалить ВРУЧНУЮ!" if lang != 'hy' else "\n⚠️ ԴԴՍ Google-աղյուսակից վճարումը պետք է ջնջել ՁԵՌՔՈՎ:"
 
+    fully_undone = success and sheet_success
     if GROUP_CHAT_ID and bot:
         try:
             executor_name = EXECUTORS.get(user_id, fallback_full_name)
             chat_id_int = int(GROUP_CHAT_ID)
             thread_id_int = get_payment_topic_thread_id(last_pay.get("method_raw", ""))
-            group_msg = f"🗑 **Отмена платежа**\n{executor_name} отменил(а) платеж:\n{last_pay['name']} | {last_pay['amount']}"
+            group_msg = (f"🗑 **Отмена платежа**\n{executor_name} отменил(а) платеж:\n{last_pay['name']} | {last_pay['amount']}" if fully_undone else f"⚠️ **Отмена платежа не завершена**\n{executor_name}: {last_pay['name']} | {last_pay['amount']}\nТребуется сверка Alfa CRM и ДДС.")
             await bot.send_message(
                 chat_id_int,
                 group_msg,
@@ -3325,9 +3549,24 @@ async def _perform_undo_payment(user_id: int, fallback_full_name: str, lang: str
         except Exception as e:
             print(f"Failed to send undo to group: {e}")
 
-    await _delete_recent_payment(dedup_key=last_pay.get("dedup_key"), pay_id=pay_id)
-    del LAST_PAYMENTS[user_id]
-    return True, text, last_pay
+    if pool and last_pay.get("dedup_key"):
+        async with pool.acquire() as conn:
+            if fully_undone:
+                await conn.execute("UPDATE recent_payments SET status='undone', undone_at=NOW(), undo_started_at=NULL WHERE dedup_key=$1 AND owner_id=$2", last_pay["dedup_key"], user_id)
+            else:
+                await conn.execute("UPDATE recent_payments SET status='undo_partial', undo_started_at=NULL WHERE dedup_key=$1 AND owner_id=$2", last_pay["dedup_key"], user_id)
+    if fully_undone:
+        LAST_PAYMENTS.pop(user_id, None)
+        recent = RECENT_PAYMENTS.get(last_pay.get("dedup_key"))
+        if recent:
+            recent["status"] = "undone"
+            recent["undone_at"] = datetime.now().timestamp()
+    else:
+        last_pay["undo_partial"] = True
+        recent = RECENT_PAYMENTS.get(last_pay.get("dedup_key"))
+        if recent:
+            recent["status"] = "undo_partial"
+    return fully_undone, text, last_pay
 
 
 @dp.message(Command("undo"))
@@ -3378,6 +3617,9 @@ async def callback_kw_dds(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     await ensure_db()
     loc = await get_user_location(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        await callback.answer("Нет доступа к этому филиалу", show_alert=True)
+        return
     lang = await get_user_language(user_id)
     tab_name = loc.get("sheets_tab")
     if not tab_name:
@@ -3385,7 +3627,8 @@ async def callback_kw_dds(callback: types.CallbackQuery):
         return
     success, val = await get_last_h_value(tab_name)
     if not success:
-        await callback.answer(f"❌ {val}", show_alert=True)
+        print(f"DDS balance read failed location={loc['code']}: {val}")
+        await callback.answer("❌ Не удалось получить остаток из ДДС.", show_alert=True)
         return
     msg = f"📊 {loc['name']} (ԴԴՍ): {val} AMD" if lang == "hy" else f"📊 {loc['name']} (по ДДС): {val} AMD"
     await callback.answer(msg, show_alert=True)
@@ -3726,6 +3969,9 @@ async def cmd_kassa(message: types.Message):
         await message.answer(t("unreg_user", lang))
         return
     loc = await get_user_location(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     executor_name = EXECUTORS.get(user_id, message.from_user.full_name)
     last_pay = LAST_PAYMENTS.get(user_id)
     webapp_url = get_kassa_webapp_url(loc["code"]) if message.chat.type == "private" else None
@@ -3819,6 +4065,10 @@ async def callback_confirm_prefix(callback: types.CallbackQuery):
     await ensure_db()
     loc  = await get_user_location(user_id)
     lang = await get_user_language(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        PENDING_PAYMENTS.pop(user_id, None)
+        await callback.message.edit_text("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     
     if ans == "yes":
         PENDING_PAYMENTS.pop(user_id, None)
@@ -3828,7 +4078,10 @@ async def callback_confirm_prefix(callback: types.CallbackQuery):
             await callback.message.edit_text(callback.message.text + "\n\n✅ " + ("Հաստատված է" if lang=='hy' else "Подтверждено"))
             original_name = customer.get('name', '')
             new_name = apply_crm_prefix(original_name, loc['crm_prefix'])
-            await update_alfacrm_customer_name(customer['id'], new_name)
+            renamed = await update_alfacrm_customer_name(customer['id'], new_name)
+            if not renamed:
+                await callback.message.answer("Չհաջողվեց թարմացնել աշակերտի մասնաճյուղը Alfa CRM-ում։ Վճարումը չի կատարվել։" if lang == "hy" else "Не удалось обновить филиал ученика в Alfa CRM. Платёж не проведён.")
+                return
             payer_name = customer.get('legal_name') or new_name
             if normalize_payment_method(pending['method_raw']) == 'c':
                 await _prompt_transfer_date(
@@ -3876,6 +4129,115 @@ async def cmd_setrole(message: types.Message):
         await message.answer(f"Ошибка БД: {e}")
     finally:
         await conn.close()
+
+@dp.message(Command("allowbranch"))
+async def cmd_allowbranch(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await ensure_db()
+    parts = message.text.split()
+    if len(parts) != 3:
+        await message.answer("Формат: /allowbranch <user_id> <GN|K|S>")
+        return
+    try:
+        target_id = int(parts[1])
+    except ValueError:
+        await message.answer("Некорректный user_id")
+        return
+    code = parts[2].upper()
+    if code not in LOCATIONS:
+        await message.answer("Неизвестный филиал. Используйте GN, K или S.")
+        return
+    try:
+        await allow_user_location(target_id, code)
+    except Exception as e:
+        await message.answer(f"Не удалось обновить доступ: {e}")
+        return
+    await message.answer(f"Доступ к филиалу {LOCATIONS[code]['name']} выдан пользователю {target_id}.")
+
+@dp.message(Command("allowuser"))
+async def cmd_allowuser(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await ensure_db()
+    parts = message.text.split()
+    if len(parts) != 2:
+        await message.answer("Формат: /allowuser <user_id>")
+        return
+    try:
+        target_id = int(parts[1])
+    except ValueError:
+        await message.answer("Некорректный user_id")
+        return
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("База данных временно недоступна.")
+        return
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO authorized_executors(user_id, granted_by) VALUES($1,$2) ON CONFLICT DO NOTHING", target_id, ADMIN_ID)
+    AUTHORIZED_EXECUTORS.add(target_id)
+    await message.answer(f"Пользователь {target_id} теперь может зарегистрироваться. Назначьте ему филиалы командой /allowbranch.")
+
+@dp.message(Command("denyuser"))
+async def cmd_denyuser(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await ensure_db()
+    parts = message.text.split()
+    if len(parts) != 2:
+        await message.answer("Формат: /denyuser <user_id>")
+        return
+    try:
+        target_id = int(parts[1])
+    except ValueError:
+        await message.answer("Некорректный user_id")
+        return
+    if target_id == ADMIN_ID:
+        await message.answer("Нельзя отозвать доступ у администратора.")
+        return
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("База данных временно недоступна.")
+        return
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM authorized_executors WHERE user_id=$1", target_id)
+        await conn.execute("DELETE FROM user_allowed_locations WHERE user_id=$1", target_id)
+        await conn.execute("DELETE FROM user_settings WHERE user_id=$1", target_id)
+        await conn.execute("DELETE FROM executors WHERE user_id=$1", target_id)
+    AUTHORIZED_EXECUTORS.discard(target_id)
+    EXECUTORS.pop(target_id, None)
+    EXECUTOR_ROLES.pop(target_id, None)
+    USER_SETTINGS.pop(target_id, None)
+    await message.answer(f"Доступ пользователя {target_id} отозван.")
+
+@dp.message(Command("denybranch"))
+async def cmd_denybranch(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await ensure_db()
+    parts = message.text.split()
+    if len(parts) != 3:
+        await message.answer("Формат: /denybranch <user_id> <GN|K|S>")
+        return
+    try:
+        target_id = int(parts[1])
+    except ValueError:
+        await message.answer("Некорректный user_id")
+        return
+    code = parts[2].upper()
+    if code not in LOCATIONS:
+        await message.answer("Неизвестный филиал. Используйте GN, K или S.")
+        return
+    allowed = await get_allowed_locations(target_id)
+    if code not in allowed:
+        await message.answer("У пользователя нет доступа к этому филиалу.")
+        return
+    try:
+        await allow_user_location(target_id, code, allowed=False)
+    except Exception as e:
+        await message.answer(f"Не удалось обновить доступ: {e}")
+        return
+    await message.answer(f"Доступ к филиалу {LOCATIONS[code]['name']} отозван у пользователя {target_id}.")
 
 @dp.message(Command("roles"))
 async def cmd_roles(message: types.Message):
@@ -3996,6 +4358,9 @@ async def cmd_rc(message: types.Message):
 
     await ensure_db()
     loc = await get_user_location(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     lang = await get_user_language(user_id)
     widget_on = await is_kassa_widget_enabled(await get_db_pool())
 
@@ -4027,13 +4392,16 @@ async def cmd_rc(message: types.Message):
 
     import zoneinfo
     from datetime import datetime
-    from api.sheets import append_expense_to_sheet
     tz = zoneinfo.ZoneInfo("Asia/Yerevan")
     date_str = datetime.now(tz).strftime("%d.%m.%Y")
 
-    success, err = await append_expense_to_sheet(date_str, reason, amount, tab_name=tab_name)
+    operation_id = f"telegram_rc_{message.chat.id}_{message.message_id}"
+    success, err, duplicate = await _append_expense_idempotent(operation_id, user_id, loc["code"], date_str, reason, amount, tab_name)
     if success:
         executor_name = EXECUTORS.get(user_id, "Неизвестный")
+        if duplicate:
+            await processing_msg.edit_text(f"✅ Этот расход уже был записан.\nСумма: {amount}\nПричина: {reason}\nФилиал: {loc['name']}")
+            return
         if widget_on:
             webapp_url = get_kassa_webapp_url(loc["code"], tab="rc") if message.chat.type == "private" else None
             card_text, card_markup = render_expense_card(amount, reason, loc["name"], executor_name, lang=lang, webapp_url=webapp_url)
@@ -4056,7 +4424,8 @@ async def cmd_rc(message: types.Message):
             except Exception as e:
                 print(f"Failed to send expense notification to group: {e}")
     else:
-        await processing_msg.edit_text(f"❌ Ошибка при добавлении расхода:\n{err}")
+        print(f"Telegram expense write failed request_id={operation_id}: {err}")
+        await processing_msg.edit_text("❌ Не удалось подтвердить запись расхода. Проверьте ДДС перед повтором.")
 
 @dp.message(Command("check"))
 async def cmd_check_kassa(message: types.Message):
@@ -4069,6 +4438,9 @@ async def cmd_check_kassa(message: types.Message):
 
     await ensure_db()
     loc = await get_user_location(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     lang = await get_user_language(user_id)
     widget_on = await is_kassa_widget_enabled(await get_db_pool())
 
@@ -4100,7 +4472,8 @@ async def cmd_check_kassa(message: types.Message):
 
     success, val = await get_last_h_value(tab_name)
     if not success:
-        await processing_msg.edit_text(f"❌ Ошибка при получении данных из таблицы: {val}")
+        print(f"DDS reconciliation read failed location={loc['code']}: {val}")
+        await processing_msg.edit_text("❌ Не удалось получить остаток из ДДС. Попробуйте позже.")
         return
 
     try:
@@ -4172,6 +4545,10 @@ async def process_payment(message: types.Message):
     
     await ensure_db()
     loc  = await get_user_location(user_id)
+    if not await user_can_access_location(user_id, loc["code"]):
+        lang = await get_user_language(user_id)
+        await message.answer("Нет доступа к этому филиалу. Обратитесь к администратору.")
+        return
     lang = await get_user_language(user_id)
 
     if user_id in PROCESSING_USERS:
@@ -4617,7 +4994,9 @@ async def _auth_webapp_request(request: Request):
         return None, JSONResponse({"detail": "Unauthorized"}, status_code=401)
     user_id = int(user["id"])
     if user_id in BANNED_USERS:
-        return None, JSONResponse({"detail": "Banned"}, status_code=403)
+        return None, JSONResponse({"detail": "Доступ к боту ограничен."}, status_code=403)
+    if user_id not in AUTHORIZED_EXECUTORS:
+        return None, JSONResponse({"detail": "Доступ к Mini App не выдан. Обратитесь к администратору."}, status_code=403)
     return user, None
 
 
@@ -4633,12 +5012,28 @@ def _serialize_tasks(rows) -> list:
 
 
 async def _resolve_webapp_location(user_id: int, requested_loc: Optional[str]):
-    if requested_loc:
-        code = requested_loc.strip().upper()
-        loc = get_location(code)
-        if loc:
-            return loc
-    return await get_user_location(user_id)
+    code = str(requested_loc or (await get_user_location(user_id))["code"]).strip().upper()
+    loc = get_location(code)
+    if not loc or code not in await get_allowed_locations(user_id):
+        return None
+    return loc
+
+
+async def get_completed_tasks(location: str, limit: int = 50):
+    pool = await get_db_pool()
+    if not pool:
+        return []
+    async with pool.acquire() as conn:
+        return await conn.fetch("SELECT c.task_id AS id, c.description, c.priority, c.completed_by, c.completed_at, COALESCE(e.name, 'ID ' || c.completed_by::text, '') AS completed_by_name FROM completed_tasks c LEFT JOIN executors e ON e.user_id=c.completed_by WHERE c.location=$1 ORDER BY c.completed_at DESC LIMIT $2", location, limit)
+
+
+async def update_task(task_id: int, location: str, description: str, priority: str) -> bool:
+    pool = await get_db_pool()
+    if not pool:
+        return False
+    async with pool.acquire() as conn:
+        result = await conn.execute("UPDATE tasks SET description=$1, priority=$2 WHERE id=$3 AND location=$4", description, normalize_priority(priority), task_id, location)
+    return result.endswith(" 1")
 
 
 @app.get("/webapp/tasks", response_class=HTMLResponse)
@@ -4654,6 +5049,8 @@ async def api_webapp_get_tasks(request: Request):
         return err
     user_id = int(user["id"])
     loc = await _resolve_webapp_location(user_id, request.query_params.get("loc"))
+    if not loc or user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу или аккаунт не зарегистрирован"}, status_code=403)
     lang = await get_user_language(user_id)
     rows = await get_tasks(location=loc["code"])
     return {
@@ -4671,16 +5068,22 @@ async def api_webapp_create_task(request: Request):
     if err:
         return err
     user_id = int(user["id"])
+    if user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Сначала зарегистрируйте имя в боте командой /start"}, status_code=403)
     body = await request.json()
     description = str(body.get("description") or "").strip()
     if not description:
-        return JSONResponse({"detail": "Description is required"}, status_code=400)
+        return JSONResponse({"detail": "Укажите описание задачи."}, status_code=400)
 
     priority = normalize_priority(body.get("priority"))
     loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     lang = await get_user_language(user_id)
 
-    await add_task(description, location=loc["code"], priority=priority)
+    task_id = await add_task(description[:1000], location=loc["code"], priority=priority)
+    if not task_id:
+        return JSONResponse({"detail": "Не удалось сохранить задачу. Попробуйте позже."}, status_code=503)
     username = user.get("username")
     full_name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or str(user_id)
     user_info = f"@{username}" if username else full_name
@@ -4690,7 +5093,43 @@ async def api_webapp_create_task(request: Request):
         print(f"api_webapp_create_task broadcast error: {e}")
 
     rows = await get_tasks(location=loc["code"])
-    return {"ok": True, "tasks": _serialize_tasks(rows)}
+    return {"ok": True, "task_id": task_id, "tasks": _serialize_tasks(rows)}
+
+
+@app.get("/api/webapp/tasks/history")
+async def api_webapp_task_history(request: Request):
+    await ensure_db()
+    user, err = await _auth_webapp_request(request)
+    if err:
+        return err
+    user_id = int(user["id"])
+    loc = await _resolve_webapp_location(user_id, request.query_params.get("loc"))
+    if not loc or user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу или аккаунт не зарегистрирован"}, status_code=403)
+    rows = await get_completed_tasks(loc["code"])
+    return {"tasks": [{"id": int(r["id"]), "description": r["description"] or "", "priority": normalize_priority(r["priority"]), "completed_at": r["completed_at"].isoformat() if r["completed_at"] else None, "completed_by": r["completed_by_name"] or ""} for r in rows]}
+
+
+@app.patch("/api/webapp/tasks/{task_id}")
+async def api_webapp_edit_task(task_id: int, request: Request):
+    await ensure_db()
+    user, err = await _auth_webapp_request(request)
+    if err:
+        return err
+    user_id = int(user["id"])
+    if user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Сначала зарегистрируйте имя в боте командой /start"}, status_code=403)
+    body = await request.json()
+    loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
+    description = str(body.get("description") or "").strip()
+    if not description:
+        return JSONResponse({"detail": "Описание задачи не может быть пустым"}, status_code=400)
+    ok = await update_task(task_id, loc["code"], description[:1000], body.get("priority", "N"))
+    if not ok:
+        return JSONResponse({"detail": "Задача не найдена в этом филиале"}, status_code=404)
+    return {"ok": True, "tasks": _serialize_tasks(await get_tasks(location=loc["code"]))}
 
 
 @app.post("/api/webapp/tasks/{task_id}/complete")
@@ -4706,8 +5145,10 @@ async def api_webapp_complete_task(task_id: int, request: Request):
         body = {}
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc or user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу или аккаунт не зарегистрирован"}, status_code=403)
     lang = await get_user_language(user_id)
-    task_desc = await delete_task(task_id)
+    task_desc = await delete_task(task_id, location=loc["code"], completed_by=user_id)
 
     if task_desc:
         username = user.get("username")
@@ -4719,7 +5160,9 @@ async def api_webapp_complete_task(task_id: int, request: Request):
             print(f"api_webapp_complete_task notify error: {e}")
 
     rows = await get_tasks(location=loc["code"])
-    return {"ok": bool(task_desc), "tasks": _serialize_tasks(rows)}
+    if not task_desc:
+        return JSONResponse({"detail": "Задача не найдена в этом филиале или уже выполнена"}, status_code=404)
+    return {"ok": True, "tasks": _serialize_tasks(rows)}
 
 
 @app.patch("/api/webapp/tasks/{task_id}/priority")
@@ -4732,7 +5175,11 @@ async def api_webapp_update_priority(task_id: int, request: Request):
     body = await request.json()
     priority = normalize_priority(body.get("priority"))
     loc = await _resolve_webapp_location(user_id, body.get("location"))
-    ok = await update_task_priority(task_id, priority)
+    if not loc or user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу или аккаунт не зарегистрирован"}, status_code=403)
+    ok = await update_task_priority(task_id, priority, location=loc["code"])
+    if not ok:
+        return JSONResponse({"detail": "Задача не найдена в этом филиале"}, status_code=404)
     rows = await get_tasks(location=loc["code"])
     return {"ok": ok, "tasks": _serialize_tasks(rows)}
 
@@ -4752,10 +5199,20 @@ async def api_webapp_kassa_state(request: Request):
         return err
     user_id = int(user["id"])
     loc = await _resolve_webapp_location(user_id, request.query_params.get("loc"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     lang = await get_user_language(user_id)
     is_reg = user_id in EXECUTORS
     exec_name = EXECUTORS.get(user_id) or " ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or str(user_id)
     last_pay = LAST_PAYMENTS.get(user_id)
+    if not last_pay:
+        pool = await get_db_pool()
+        if pool:
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow("SELECT * FROM recent_payments WHERE owner_id=$1 AND status IN ('completed','undo_partial','undoing') AND undone_at IS NULL ORDER BY created_at DESC LIMIT 1", user_id)
+            if row:
+                last_pay = {"pay_id": row["pay_id"], "name": row["customer_name"], "amount": row["amount"], "dedup_key": row["dedup_key"], "method_raw": row["method"], "sheet_row": row["sheet_row"], "tab_name": row["tab_name"], "executor_name": row["executor_name"], "loc_code": row["location_code"], "crm_undone": row["crm_undone"], "sheet_undone": row["sheet_undone"]}
+                LAST_PAYMENTS[user_id] = last_pay
     return {
         "location_code": loc["code"],
         "location_name": loc["name"],
@@ -4778,11 +5235,15 @@ async def api_webapp_kassa_customers(request: Request):
     if err:
         return err
     user_id = int(user["id"])
+    if user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Сначала зарегистрируйте имя в боте командой /start"}, status_code=403)
     q = (request.query_params.get("q") or "").strip()
     if len(q) < 2 and not q.isdigit():
         return {"customers": []}
 
     loc = await _resolve_webapp_location(user_id, request.query_params.get("loc"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     crm_prefix = loc["crm_prefix"]
 
     cid = extract_customer_id(q) if (q.isdigit() or is_url_or_link(q)) else None
@@ -4795,8 +5256,19 @@ async def api_webapp_kassa_customers(request: Request):
         raw_list = await get_alfacrm_customers_by_name(q)
 
     results = []
-    for c in raw_list[:15]:
+    for c in raw_list:
+        if len(results) >= 15:
+            break
         c_name = c.get("name") or ""
+        customer_loc = c.get("location_id")
+        try:
+            if customer_loc is not None and int(customer_loc) != int(loc["location_id"]):
+                continue
+        except (TypeError, ValueError):
+            pass
+        tagged_elsewhere = any(other_code != loc["code"] and check_crm_prefix(c_name, other["crm_prefix"]) for other_code, other in LOCATIONS.items())
+        if tagged_elsewhere:
+            continue
         phones = c.get("phone", [])
         if phones and isinstance(phones, list):
             p_str = ", ".join(str(p) for p in phones)
@@ -4824,13 +5296,18 @@ async def api_webapp_kassa_dds(request: Request):
     if err:
         return err
     user_id = int(user["id"])
+    if user_id not in EXECUTORS:
+        return JSONResponse({"detail": "Сначала зарегистрируйте имя в боте командой /start"}, status_code=403)
     loc = await _resolve_webapp_location(user_id, request.query_params.get("loc"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     tab_name = loc.get("sheets_tab")
     if not tab_name:
         return JSONResponse({"detail": "Вкладка ДДС не настроена"}, status_code=400)
     ok, val = await get_last_h_value(tab_name)
     if not ok:
-        return JSONResponse({"detail": str(val)}, status_code=500)
+        print(f"DDS balance read failed location={loc['code']}: {val}")
+        return JSONResponse({"detail": "Не удалось получить остаток из ДДС. Попробуйте позже."}, status_code=502)
     return {"ok": True, "dds_balance": val}
 
 
@@ -4869,6 +5346,8 @@ async def api_webapp_kassa_pay(request: Request):
             return JSONResponse({"detail": "Укажите, откуда был перевод на карту"}, status_code=400)
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     lang = await get_user_language(user_id)
     executor_name = EXECUTORS[user_id]
     method_label = PAYMENT_METHODS[method_raw]
@@ -4880,9 +5359,19 @@ async def api_webapp_kassa_pay(request: Request):
             return JSONResponse({"detail": "Ученик не найден в Alfa CRM"}, status_code=404)
 
         customer_name = customer.get("name") or ""
+        customer_loc = customer.get("location_id")
+        try:
+            if customer_loc is not None and int(customer_loc) != int(loc["location_id"]):
+                return JSONResponse({"detail": "Ученик относится к другому филиалу. Проверьте выбранный филиал."}, status_code=403)
+        except (TypeError, ValueError):
+            pass
+        if any(other_code != loc["code"] and check_crm_prefix(customer_name, other["crm_prefix"]) for other_code, other in LOCATIONS.items()):
+            return JSONResponse({"detail": "Ученик отмечен как клиент другого филиала."}, status_code=403)
         if body.get("apply_prefix") and not check_crm_prefix(customer_name, loc["crm_prefix"]):
             customer_name = apply_crm_prefix(customer_name, loc["crm_prefix"])
-            await update_alfacrm_customer_name(customer_id, customer_name)
+            renamed = await update_alfacrm_customer_name(customer_id, customer_name)
+            if not renamed:
+                return JSONResponse({"detail": "Не удалось обновить филиал ученика в Alfa CRM. Платёж не проведён."}, status_code=502)
 
         payer_name = customer.get("legal_name") or customer_name
         result = await record_payment_core(
@@ -4900,10 +5389,13 @@ async def api_webapp_kassa_pay(request: Request):
         )
 
         st = result["status"]
+        if st == "location_forbidden":
+            return JSONResponse({"detail": "Нет доступа к выбранному филиалу. Платёж не проведён."}, status_code=403)
         if st in ("duplicate_processing", "duplicate_completed"):
             return JSONResponse({"detail": "Этот платёж уже был только что проведён (защита от дубля)"}, status_code=409)
         if st == "crm_error":
-            return JSONResponse({"detail": f"Ошибка Alfa CRM: {result['error']}"}, status_code=502)
+            print(f"AlfaCRM payment failed user_id={user_id}: {result['error']}")
+            return JSONResponse({"detail": "Alfa CRM не подтвердила платёж. Проверьте историю операций перед повтором."}, status_code=502)
 
         sheet_success = result["sheet_ok"]
         sheet_err = result["sheet_err"]
@@ -4921,7 +5413,7 @@ async def api_webapp_kassa_pay(request: Request):
                 executor_name=executor_name,
                 loc_name=loc["name"],
                 lang=lang,
-                sheet_warning=("" if sheet_success else str(sheet_err)),
+                sheet_warning=("" if sheet_success else ("ԴԴՍ-ում գրառումը չի հաստատվել։ Ստուգեք աղյուսակը։" if lang == "hy" else "Запись в ДДС не подтверждена. Проверьте таблицу.")),
                 webapp_url=webapp_url,
                 payment_date=receipt_date,
                 transfer_source=receipt_source,
@@ -4938,6 +5430,7 @@ async def api_webapp_kassa_pay(request: Request):
             "payment_date": receipt_date,
             "transfer_source": receipt_source,
             "sheet_ok": sheet_success,
+            "sheet_error": "",
             "last_payment": {"pay_id": result["pay_id"], "name": customer_name, "amount": amount_int},
         }
     finally:
@@ -4964,6 +5457,43 @@ async def api_webapp_kassa_undo(request: Request):
     return {"ok": True, "message": text}
 
 
+async def _append_expense_idempotent(request_id: str, user_id: int, location_code: str,
+                                     date_str: str, reason: str, amount: int, tab_name: str):
+    pool = await get_db_pool()
+    if not pool:
+        return False, "Database unavailable", False
+    async with pool.acquire() as conn:
+        inserted = await conn.fetchval("INSERT INTO kassa_expense_requests(request_id,user_id,location_code,amount,reason,state) VALUES($1,$2,$3,$4,$5,'processing') ON CONFLICT(request_id) DO NOTHING RETURNING request_id", request_id, user_id, location_code, amount, reason)
+        if not inserted:
+            existing = await conn.fetchrow("SELECT * FROM kassa_expense_requests WHERE request_id=$1", request_id)
+            if not existing or existing["user_id"] != user_id or existing["location_code"] != location_code or existing["amount"] != amount or existing["reason"] != reason:
+                return False, "Operation id conflicts with a different request", False
+            if existing["state"] == "completed":
+                return True, "Already recorded", True
+            if existing["state"] == "processing":
+                age = datetime.now(zoneinfo.ZoneInfo("UTC")) - existing["created_at"]
+                if age.total_seconds() < 300:
+                    return False, "Operation is still processing", False
+            await conn.execute("UPDATE kassa_expense_requests SET state='processing', created_at=NOW() WHERE request_id=$1", request_id)
+
+    # Share the same per-tab lock with payment inserts so concurrent ledger writes don't select one row.
+    async with pool.acquire() as conn:
+        await conn.fetchval("SELECT pg_advisory_lock(hashtext($1))", tab_name)
+        try:
+            from api.sheets import append_expense_to_sheet
+            success, sheet_err = await append_expense_to_sheet(date_str, reason, amount, tab_name=tab_name, operation_id=request_id)
+        finally:
+            await conn.fetchval("SELECT pg_advisory_unlock(hashtext($1))", tab_name)
+    if not success:
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE kassa_expense_requests SET state='failed' WHERE request_id=$1", request_id)
+        return False, sheet_err, False
+    result = {"ok": True, "amount": amount, "reason": reason, "request_id": request_id}
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE kassa_expense_requests SET state='completed', result=$2::jsonb WHERE request_id=$1", request_id, json.dumps(result, ensure_ascii=False))
+    return True, "Recorded", False
+
+
 @app.post("/api/webapp/kassa/expense")
 async def api_webapp_kassa_expense(request: Request):
     await ensure_db()
@@ -4982,19 +5512,26 @@ async def api_webapp_kassa_expense(request: Request):
     reason = str(body.get("reason") or "").strip()
     if amount <= 0 or not reason:
         return JSONResponse({"detail": "Укажите сумму и причину расхода"}, status_code=400)
+    request_id = str(body.get("request_id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", request_id):
+        return JSONResponse({"detail": "Не удалось подтвердить идентификатор операции. Обновите приложение."}, status_code=400)
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     lang = await get_user_language(user_id)
     tab_name = loc.get("sheets_tab")
     if not tab_name:
         return JSONResponse({"detail": "Вкладка ДДС не настроена"}, status_code=400)
 
-    from api.sheets import append_expense_to_sheet
     tz = zoneinfo.ZoneInfo("Asia/Yerevan")
     date_str = datetime.now(tz).strftime("%d.%m.%Y")
-    success, sheet_err = await append_expense_to_sheet(date_str, reason, amount, tab_name=tab_name)
+    success, sheet_err, duplicate = await _append_expense_idempotent(request_id, user_id, loc["code"], date_str, reason, amount, tab_name)
+    if duplicate and success:
+        return {"ok": True, "amount": amount, "reason": reason, "request_id": request_id}
     if not success:
-        return JSONResponse({"detail": f"Ошибка ДДС: {sheet_err}"}, status_code=502)
+        print(f"Expense write failed request_id={request_id}: {sheet_err}")
+        return JSONResponse({"detail": f"Не удалось подтвердить запись расхода. Код операции: {request_id}. Проверьте ДДС перед повтором."}, status_code=502)
 
     executor_name = EXECUTORS.get(user_id, "Неизвестный")
     try:
@@ -5013,7 +5550,8 @@ async def api_webapp_kassa_expense(request: Request):
         except Exception as e:
             print(f"api_webapp_kassa_expense group error: {e}")
 
-    return {"ok": True, "amount": amount, "reason": reason}
+    result = {"ok": True, "amount": amount, "reason": reason, "request_id": request_id}
+    return result
 
 
 @app.post("/api/webapp/kassa/check")
@@ -5035,6 +5573,8 @@ async def api_webapp_kassa_check(request: Request):
         return JSONResponse({"detail": "Неверный формат суммы"}, status_code=400)
 
     loc = await _resolve_webapp_location(user_id, body.get("location"))
+    if not loc:
+        return JSONResponse({"detail": "Нет доступа к этому филиалу"}, status_code=403)
     lang = await get_user_language(user_id)
     tab_name = loc.get("sheets_tab")
     if not tab_name:
@@ -5042,7 +5582,8 @@ async def api_webapp_kassa_check(request: Request):
 
     success, val = await get_last_h_value(tab_name)
     if not success:
-        return JSONResponse({"detail": f"Ошибка ДДС: {val}"}, status_code=502)
+        print(f"DDS reconciliation read failed location={loc['code']}: {val}")
+        return JSONResponse({"detail": "Не удалось сверить остаток с ДДС. Попробуйте позже."}, status_code=502)
 
     try:
         last_h = float(str(val).replace(" ", "").replace("\xa0", "").replace(",", "."))

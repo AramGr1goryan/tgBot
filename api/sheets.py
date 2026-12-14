@@ -219,7 +219,7 @@ async def update_payment_in_sheet_to_zero(row_index: int, tab_name: str = None):
         return False, str(e)
 
 
-async def append_expense_to_sheet(date_str: str, reason: str, amount: int, tab_name: str = None):
+async def append_expense_to_sheet(date_str: str, reason: str, amount: int, tab_name: str = None, operation_id: str = ""):
     sheet_id = os.environ.get("GOOGLE_SHEET_ID")
     if not tab_name:
         tab_name = os.environ.get("GOOGLE_SHEET_TAB_NAME", "Оплаты Манташяна")
@@ -234,6 +234,15 @@ async def append_expense_to_sheet(date_str: str, reason: str, amount: int, tab_n
         client = await agcm.authorize()
         spreadsheet = await client.open_by_key(sheet_id)
         worksheet = await spreadsheet.worksheet(tab_name)
+
+        # Column M stores the idempotency key; existing ledger columns remain untouched.
+        marked_row = None
+        if operation_id:
+            markers = await worksheet.get_values("M:M")
+            for i, row in enumerate(markers, start=1):
+                if row and row[0] == operation_id:
+                    marked_row = i
+                    break
         
         # Parse month from date (e.g. 18.09.2026 -> 9)
         month = ""
@@ -267,9 +276,11 @@ async def append_expense_to_sheet(date_str: str, reason: str, amount: int, tab_n
             if has_data:
                 last_row_with_data = i + 1
                 
-        next_row = last_row_with_data + 1
+        next_row = marked_row or (last_row_with_data + 1)
         
         # Update columns A through G
+        if operation_id:
+            await worksheet.update(values=[[operation_id]], range_name=f"M{next_row}:M{next_row}", value_input_option='RAW')
         await worksheet.update(
             values=[row_data_ag],
             range_name=f"A{next_row}:G{next_row}",

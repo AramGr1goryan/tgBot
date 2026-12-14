@@ -1,413 +1,118 @@
 # api/kassa_webapp.py
 # Telegram Mini App (WebApp) for RobixLab Kassa: Payments, Expenses (/rc), Cash Reconciliation (/check), Undo (/undo)
 
-KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
+from api.webapp_ui import render_app
+
+
+KASSA_WEBAPP_HTML = render_app("kassa", r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RobixLab Касса</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>{{boot}}</script>
 <style>
-  :root {
-    --bg: var(--tg-theme-bg-color, #0f1115);
-    --surface: var(--tg-theme-secondary-bg-color, #181c24);
-    --card: var(--tg-theme-section-bg-color, #1e232e);
-    --text: var(--tg-theme-text-color, #f4f6fa);
-    --hint: var(--tg-theme-hint-color, #8d96a8);
-    --accent: var(--tg-theme-button-color, #3b82f6);
-    --accent-text: var(--tg-theme-button-text-color, #ffffff);
-    --sep: var(--tg-theme-section-separator-color, rgba(255,255,255,0.08));
-    --ok: #22c55e;
-    --ok-bg: rgba(34, 197, 94, 0.14);
-    --warn: #f59e0b;
-    --warn-bg: rgba(245, 158, 11, 0.15);
-    --err: #ef4444;
-    --err-bg: rgba(239, 68, 68, 0.14);
-    --radius: 16px;
-  }
-
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-
-  html, body {
-    margin: 0;
-    padding: 0;
-    min-height: 100%;
-    background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Inter, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  body {
-    padding: 14px 14px 40px;
-    max-width: 600px;
-    margin: 0 auto;
-  }
-
-  /* Header */
-  .hero {
-    background: var(--surface);
-    border: 1px solid var(--sep);
-    border-radius: 20px;
-    padding: 15px 16px;
-    margin-bottom: 12px;
-  }
-  .hero-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 4px;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 11px;
-    font-weight: 700;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(59, 130, 246, 0.14);
-    color: var(--accent);
-  }
-  .pill.exec {
-    background: var(--ok-bg);
-    color: var(--ok);
-  }
-  .title {
-    margin: 2px 0 0;
-    font-size: 21px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-  }
-  .switch-btn {
-    border: 1px solid var(--sep);
-    background: var(--card);
-    color: var(--text);
-    border-radius: 12px;
-    padding: 8px 11px;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-    text-decoration: none;
-    white-space: nowrap;
-  }
-
-  /* Nav Tabs */
-  .tabs {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 6px;
-    background: var(--surface);
-    border: 1px solid var(--sep);
-    padding: 5px;
-    border-radius: 16px;
-    margin-bottom: 14px;
-  }
-  .tab {
-    border: 0;
-    background: transparent;
-    color: var(--hint);
-    font-size: 13px;
-    font-weight: 700;
-    padding: 10px 6px;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: all .16s ease;
-  }
-  .tab.active {
-    background: var(--accent);
-    color: var(--accent-text);
-    box-shadow: 0 4px 12px rgba(0,0,0,0.2);
-  }
-
-  .panel { display: none; }
-  .panel.active { display: block; }
-
-  .box {
-    background: var(--surface);
-    border: 1px solid var(--sep);
-    border-radius: 18px;
-    padding: 15px;
-    margin-bottom: 12px;
-  }
-  .lbl {
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--hint);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 8px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .inp-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-  input[type="text"], input[type="number"] {
-    width: 100%;
-    height: 46px;
-    border-radius: 13px;
-    border: 1px solid var(--sep);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: 15px;
-    font-weight: 600;
-    padding: 0 38px 0 13px;
-    outline: none;
-    transition: border-color .15s ease;
-  }
-  input:focus { border-color: var(--accent); }
-
-  .clear-btn {
-    position: absolute;
-    right: 8px;
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    border: 0;
-    background: var(--card);
-    color: var(--hint);
-    font-size: 13px;
-    cursor: pointer;
-    display: none;
-    align-items: center;
-    justify-content: center;
-  }
-  .clear-btn.show { display: inline-flex; }
-
-  /* Search results */
-  .results {
-    margin-top: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-height: 240px;
-    overflow-y: auto;
-  }
-  .c-item {
-    border: 1px solid var(--sep);
-    background: var(--card);
-    border-radius: 13px;
-    padding: 10px 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    cursor: pointer;
-    text-align: left;
-    color: var(--text);
-    transition: border-color .15s ease, transform .12s ease;
-  }
-  .c-item:active { transform: scale(0.98); }
-  .c-item.sel {
-    border-color: var(--accent);
-    background: rgba(59, 130, 246, 0.14);
-  }
-  .c-main { min-width: 0; flex: 1; }
-  .c-name { font-size: 14px; font-weight: 700; word-break: break-word; }
-  .c-sub { font-size: 11px; color: var(--hint); margin-top: 2px; }
-  .c-tag {
-    font-size: 10px;
-    font-weight: 800;
-    padding: 3px 7px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-  .c-tag.ok { background: var(--ok-bg); color: var(--ok); }
-  .c-tag.warn { background: var(--warn-bg); color: var(--warn); }
-
-  .pref-notice {
-    margin-top: 8px;
-    padding: 9px 11px;
-    border-radius: 11px;
-    background: var(--warn-bg);
-    color: var(--warn);
-    font-size: 12px;
-    font-weight: 600;
-    display: none;
-  }
-  .pref-notice.show { display: block; }
-
-  /* Amount presets */
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 9px;
-  }
-  .chip {
-    border: 1px solid var(--sep);
-    background: var(--card);
-    color: var(--text);
-    border-radius: 999px;
-    padding: 6px 11px;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: all .14s ease;
-  }
-  .chip:active { transform: scale(0.94); }
-  .chip.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-text);
-  }
-
-  /* Payment methods */
-  .methods {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .m-btn {
-    border: 2px solid var(--sep);
-    background: var(--card);
-    color: var(--text);
-    border-radius: 14px;
-    padding: 12px 10px;
-    font-size: 14px;
-    font-weight: 700;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    transition: all .15s ease;
-  }
-  .m-btn.sel.n { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
-  .m-btn.sel.bn { border-color: var(--accent); background: rgba(59,130,246,0.15); color: var(--accent); }
-  .m-btn.c { grid-column: 1 / -1; }
-  .m-btn.sel.c { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
-  .date-hint { margin-top: 6px; font-size: 12px; color: var(--hint); }
-
-  .primary-btn {
-    width: 100%;
-    height: 50px;
-    border: 0;
-    border-radius: 15px;
-    background: var(--accent);
-    color: var(--accent-text);
-    font-size: 15px;
-    font-weight: 800;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    transition: transform .14s ease, opacity .14s ease;
-  }
-  .primary-btn:active { transform: scale(0.98); }
-  .primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-  .danger-btn {
-    width: 100%;
-    height: 44px;
-    border: 1px solid rgba(239,68,68,0.35);
-    border-radius: 13px;
-    background: var(--err-bg);
-    color: var(--err);
-    font-size: 13px;
-    font-weight: 700;
-    cursor: pointer;
-    margin-top: 10px;
-  }
-
-  .status-banner {
-    border-radius: 15px;
-    padding: 13px 14px;
-    margin-top: 12px;
-    font-size: 13px;
-    line-height: 1.45;
-    display: none;
-  }
-  .status-banner.show { display: block; }
-  .status-banner.ok { background: var(--ok-bg); border: 1px solid rgba(34,197,94,0.35); color: var(--text); }
-  .status-banner.err { background: var(--err-bg); border: 1px solid rgba(239,68,68,0.35); color: var(--text); }
-
-  .dds-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 14px;
-    border-radius: 14px;
-    background: var(--card);
-    border: 1px solid var(--sep);
-    margin-bottom: 12px;
-  }
-  .dds-val { font-size: 18px; font-weight: 800; color: var(--accent); }
-
-  .toast {
-    position: fixed;
-    top: 14px;
-    left: 50%;
-    transform: translateX(-50%) translateY(-80px);
-    background: #111827;
-    color: #fff;
-    padding: 10px 16px;
-    border-radius: 999px;
-    font-size: 13px;
-    font-weight: 600;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
-    transition: transform .25s cubic-bezier(.22,1,.36,1);
-    z-index: 80;
-    white-space: nowrap;
-  }
-  .toast.show { transform: translateX(-50%) translateY(0); }
+{{style}}
+  .panel,.status-banner,.pref-notice,.clear-btn { display:none }
+  .panel.active,.status-banner.show,.pref-notice.show { display:block }
+  .box+.box,.status-banner { margin-top:16px }
+  .inp-wrap { position:relative }
+  .inp-wrap>.ico,.clear-btn { position:absolute; top:50%; transform:translateY(-50%); color:var(--hint) }
+  .inp-wrap>.ico { left:14px; pointer-events:none }
+  #studentQuery { padding-inline:42px }
+  .clear-btn { right:0; width:44px; height:44px }
+  .clear-btn.show { display:flex }
+  .clear-btn:active:not(:disabled) { transform:translateY(-50%) scale(.9) }
+  #searchStatus { font-weight:500; text-align:right; max-width:60%; color:var(--accent) }
+  .results:not(:empty) { margin-top:8px; background:var(--card); border-radius:16px; border:1px solid var(--line); overflow:hidden }
+  .c-item { display:flex; align-items:center; width:100%; justify-content:space-between; gap:8px; padding:12px; text-align:left }
+  .c-item+.c-item { border-top:1px solid var(--line) }
+  .c-item.sel { background:var(--soft); color:var(--accent) }
+  .c-item.sel .c-main { margin-right:auto }
+  .c-main { min-width:0 }
+  .c-name,.c-sub { overflow-wrap:anywhere }
+  .c-name { font-weight:650 }
+  .c-sub,.date-hint { font-size:13px; color:var(--hint); font-weight:400; margin-top:4px }
+  .c-tag { flex:none; font-size:13px; font-weight:650 }
+  .warn,.pref-notice { color:var(--amber) }
+  .pref-notice { font-size:13px; margin-top:8px }
+  .money { position:relative; display:flex; gap:6px; align-items:center; margin-top:4px }
+  .money input,.formatted { color:inherit; font-size:clamp(30px,9vw,42px); font-weight:700; padding:0; border:0; background:none; width:100%; appearance:textfield; border-radius:3px; line-height:1.25; letter-spacing:-.035em }
+  .formatted { display:none; position:absolute; pointer-events:none }
+  .money input.has-value:not(:focus) { color:transparent }
+  .money input.has-value:not(:focus)+.formatted { display:block }
+  .feature:has(.key-open)::before { right:62px; background-size:auto 83% }
+  [data-theme=dark] .feature:has(.key-open)::before { right:0; background-size:auto 100% }
+  @media(max-width:365px) { .feature:has(.key-open)::before { opacity:.32 } }
+  .money input::-webkit-inner-spin-button,.money input::-webkit-outer-spin-button { appearance:none }
+  .money input::placeholder { color:inherit; opacity:.86 }
+  .money input:focus-visible { outline:none }
+  .feature:focus-within { box-shadow:inset 0 0 0 2px currentColor,0 0 0 2px var(--accent) }
+  .feature:focus-within::before,.feature.long::before { opacity:.1 }
+  .feature.long input,.feature.long .formatted { font-size:clamp(20px,6vw,31px) }
+  .key-open { width:44px; height:44px; position:absolute; right:0; top:calc(50% - 22px); background:#12204e70; color:white; border-radius:14px }
+  [data-theme=dark] .key-open { background:var(--soft); color:var(--accent) }
+  #payAmount,#rcAmount { padding-right:48px }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:9px }
+  .chip { min-height:41px; flex:auto; padding:6px 9px; border-radius:12px; font-size:13px; background:var(--card); border:1px solid var(--line) }
+  #payChips,#rcChips { display:grid; grid-template-columns:repeat(5,1fr); gap:4px }
+  .chip[data-v] { padding-inline:0; font-size:clamp(11px,3.4vw,14px); white-space:nowrap }
+  .methods { display:grid; grid-template-columns:repeat(3,1fr); gap:7px }
+  .m-btn { flex-direction:column; font-size:clamp(12px,3.55vw,15px); min-height:76px; border:1px solid var(--line); background:var(--card); border-radius:16px; overflow-wrap:anywhere }
+  .m-btn .ico { width:23px; height:23px }
+  .chip.active,.m-btn.sel { color:var(--accent); background:var(--soft); border-color:var(--accent) }
+  #transferDateBox { padding-bottom:5px }
+  .dds-card { display:flex; align-items:center; justify-content:space-between; padding:14px; gap:10px; border:1px solid var(--line); background:var(--card); border-radius:16px; margin-bottom:16px }
+  .dds-val { font-size:22px; font-weight:700; overflow-wrap:anywhere }
+  .switch-btn { background:var(--soft); color:var(--accent); font-size:13px; min-height:44px; border-radius:13px; padding:8px; flex:none }
+  #lastPayBox { margin-top:16px; border-top:1px solid var(--line) }
+  summary { padding:14px 0; font-size:14px; font-weight:600; color:var(--hint) }
+  summary .ico { vertical-align:middle; margin:0 5px }
+  #lastPayInfo { font-weight:600; overflow-wrap:anywhere }
+  .danger-btn { color:var(--red); min-height:46px; font-size:14px }
+  .status-banner { border:1px solid var(--line); background:var(--card); padding:15px; border-radius:16px; overflow-wrap:anywhere; white-space:pre-line; animation:rise .2s ease }
+  .ok { color:var(--green) }
+  .err { color:var(--red) }
+  .pad { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-bottom:14px }
+  .pad button { min-height:49px; border-radius:14px; background:var(--card); font-size:22px }
+  #padValue { display:block; text-align:center; font-size:clamp(23px,7vw,34px); font-weight:650; color:var(--accent); margin:14px 0 }
+  #reviewInfo { display:grid; gap:10px; margin:16px 0; overflow-wrap:anywhere }
+  #reviewInfo strong { color:var(--accent); font-size:26px }
+  #reviewInfo span { color:var(--hint) }
 </style>
 </head>
-<body>
-
-<div class="toast" id="toast"></div>
-
-<section class="hero">
-  <div class="hero-top">
-    <div>
-      <div class="badges">
-        <span class="pill" id="locPill">📍 ...</span>
-        <span class="pill exec" id="execPill">👤 ...</span>
-      </div>
-      <h1 class="title" id="pageTitle">Касса и Платежи</h1>
-    </div>
-    <a class="switch-btn" id="toTasksLink" href="/webapp/tasks">📋 <span id="toTasksText">Задачи</span></a>
-  </div>
-</section>
-
-<nav class="tabs" id="tabs">
-  <button class="tab active" data-t="pay" type="button" id="tabPay">💳 Оплата</button>
-  <button class="tab" data-t="rc" type="button" id="tabRc">💸 Расход</button>
-  <button class="tab" data-t="check" type="button" id="tabCheck">📊 Сверка</button>
+<body class="loading">
+{{header}}
+<nav class="segments" id="tabs">
+  <button class="tab active" data-t="pay" type="button" id="tabPay">Оплата</button>
+  <button class="tab" data-t="rc" type="button" id="tabRc">Расход</button>
+  <button class="tab" data-t="check" type="button" id="tabCheck">Сверка</button>
 </nav>
 
 <!-- TAB 1: PAYMENT -->
 <section class="panel active" id="panel-pay">
   <div class="box">
     <div class="lbl">
-      <span id="lblStudent">1. Ученик (Alfa CRM)</span>
+      <span id="lblStudent">Ученик (Alfa CRM)</span>
       <span id="searchStatus"></span>
     </div>
-    <div class="inp-wrap">
-      <input type="text" id="studentQuery" placeholder="Имя, фамилия или CRM ID..." autocomplete="off">
-      <button class="clear-btn" id="clearStudentBtn" type="button">✕</button>
+    <div class="inp-wrap">{{search}}
+      <input type="text" id="studentQuery" aria-labelledby="lblStudent" placeholder="Имя, фамилия или CRM ID..." autocomplete="off">
+      <button class="clear-btn" id="clearStudentBtn" aria-label="Очистить" type="button">{{close}}</button>
     </div>
     <div class="results" id="studentResults"></div>
     <div class="pref-notice" id="prefNotice"></div>
   </div>
 
   <div class="box">
-    <div class="lbl"><span id="lblAmount">2. Сумма (AMD)</span></div>
-    <input type="number" id="payAmount" inputmode="numeric" placeholder="Например: 50000">
+    <div class="feature">
+      <label class="caption" id="lblAmount" for="payAmount">Сумма оплаты · AMD</label>
+      <div class="money">
+        <input type="number" id="payAmount" inputmode="numeric" placeholder="0">
+        <button type="button" class="key-open" data-input="payAmount" aria-label="Клавиатура">{{pad}}</button>
+      </div>
+    </div>
     <div class="chips" id="payChips">
       <button class="chip" data-v="2000" type="button">2 000</button>
       <button class="chip" data-v="25000" type="button">25 000</button>
@@ -418,24 +123,24 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="box">
-    <div class="lbl"><span id="lblMethod">3. Способ оплаты</span></div>
+    <div class="lbl"><span id="lblMethod">Способ оплаты</span></div>
     <div class="methods" id="methodGrid">
-      <button class="m-btn sel n" data-m="n" type="button">💵 <span id="mCash">Наличные (n)</span></button>
-      <button class="m-btn bn" data-m="b.n" type="button">💳 <span id="mTerm">Терминал (b.n)</span></button>
-      <button class="m-btn c" data-m="c" type="button">📲 <span id="mCard">Перевод на карту (c)</span></button>
+      <button class="m-btn sel n" data-m="n" type="button">{{cash}} <span id="mCash">Наличные</span></button>
+      <button class="m-btn bn" data-m="b.n" type="button">{{card}} <span id="mTerm">Терминал</span></button>
+      <button class="m-btn c" data-m="c" type="button">{{send}} <span id="mCard">Перевод</span></button>
     </div>
   </div>
 
   <div class="box" id="transferDateBox" style="display:none;">
-    <div class="lbl"><span id="lblTransferDate">4. Дата перевода на карту</span></div>
-    <input type="date" id="transferDate">
+    <div class="lbl"><span id="lblTransferDate">Дата перевода на карту</span></div>
+    <input type="date" id="transferDate" aria-labelledby="lblTransferDate">
     <div class="chips" id="dateChips">
       <button class="chip" data-d="today" type="button" id="chipToday">Сегодня</button>
       <button class="chip" data-d="yesterday" type="button" id="chipYesterday">Вчера</button>
     </div>
     <div class="date-hint" id="transferDateHint">Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.</div>
 
-    <div class="lbl" style="margin-top:14px;"><span id="lblTransferSource">5. Откуда был перевод</span></div>
+    <div class="lbl" style="margin-top:14px;"><span id="lblTransferSource">Откуда был перевод</span></div>
     <div class="chips" id="sourceChips">
       <button class="chip" data-s="RocketLine" type="button">RocketLine</button>
       <button class="chip" data-s="Ameria Credit" type="button">Ameria Credit</button>
@@ -443,24 +148,28 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
       <button class="chip" data-s="AmeriaTransfer" type="button">AmeriaTransfer</button>
       <button class="chip" data-s="__custom__" type="button" id="chipSrcOther">Другое...</button>
     </div>
-    <input type="text" id="transferSourceCustom" placeholder="Укажите банк или сервис..." style="display:none;margin-top:8px;">
+    <input type="text" id="transferSourceCustom" aria-labelledby="lblTransferSource" placeholder="Укажите банк или сервис..." style="display:none;margin-top:8px;">
   </div>
 
-  <button class="primary-btn" id="submitPayBtn" type="button">✅ <span id="btnPayText">Провести оплату</span></button>
-  <div class="status-banner" id="payResult"></div>
+  <div class="status-banner" role="status" id="payResult"></div>
 
-  <div class="box" id="lastPayBox" style="display:none;margin-top:14px;">
-    <div class="lbl"><span id="lblLastPay">Последний платёж</span></div>
-    <div id="lastPayInfo" style="font-size:14px;font-weight:700;"></div>
-    <button class="danger-btn" id="undoPayBtn" type="button">🗑 <span id="btnUndoText">Отменить последний платёж</span></button>
-  </div>
+  <details id="lastPayBox" hidden>
+    <summary>{{history}}<span id="lblLastPay">Последний платёж</span></summary>
+    <div id="lastPayInfo"></div>
+    <button class="danger-btn" id="undoPayBtn" type="button"><span id="btnUndoText">Отменить последний платёж</span></button>
+  </details>
 </section>
 
 <!-- TAB 2: EXPENSE (/rc) -->
 <section class="panel" id="panel-rc">
   <div class="box">
-    <div class="lbl"><span id="lblRcAmount">Сумма расхода (AMD)</span></div>
-    <input type="number" id="rcAmount" inputmode="numeric" placeholder="Например: 5000">
+    <div class="feature">
+      <label class="caption" id="lblRcAmount" for="rcAmount">Сумма расхода · AMD</label>
+      <div class="money">
+        <input type="number" id="rcAmount" inputmode="numeric" placeholder="0">
+        <button type="button" class="key-open" data-input="rcAmount" aria-label="Клавиатура">{{pad}}</button>
+      </div>
+    </div>
     <div class="chips" id="rcChips">
       <button class="chip" data-v="1000" type="button">1 000</button>
       <button class="chip" data-v="2000" type="button">2 000</button>
@@ -472,11 +181,10 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
 
   <div class="box">
     <div class="lbl"><span id="lblRcReason">Причина расхода</span></div>
-    <input type="text" id="rcReason" placeholder="Например: Хозтовары, вода, маркеры...">
+    <input type="text" id="rcReason" aria-labelledby="lblRcReason" placeholder="Например: Хозтовары, вода, маркеры...">
   </div>
 
-  <button class="primary-btn" id="submitRcBtn" type="button">💸 <span id="btnRcText">Записать расход в ДДС</span></button>
-  <div class="status-banner" id="rcResult"></div>
+  <div class="status-banner" role="status" id="rcResult"></div>
 </section>
 
 <!-- TAB 3: CHECK KASSA (/check) -->
@@ -486,45 +194,77 @@ KASSA_WEBAPP_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="lbl" style="margin-bottom:2px;"><span id="lblDdsCur">Текущее сальдо по ДДС</span></div>
         <div class="dds-val" id="ddsVal">— AMD</div>
+        <div class="date-hint" id="ddsUpdatedAt"></div>
       </div>
-      <button class="switch-btn" id="loadDdsBtn" type="button">↻ <span id="btnLoadDds">Показать</span></button>
+      <button class="switch-btn" id="loadDdsBtn" type="button">{{refresh}} <span id="btnLoadDds">Показать</span></button>
     </div>
 
-    <div class="lbl"><span id="lblCheckAmount">Фактическая сумма в кассе (AMD)</span></div>
-    <input type="number" id="checkAmount" inputmode="numeric" placeholder="Введите сумму наличных в кассе...">
+    <div class="feature">
+      <label class="caption" id="lblCheckAmount" for="checkAmount">Наличные в кассе · AMD</label>
+      <div class="money">
+        <input type="number" id="checkAmount" inputmode="decimal" placeholder="0">
+      </div>
+    </div>
   </div>
 
-  <button class="primary-btn" id="submitCheckBtn" type="button">📊 <span id="btnCheckText">Сверить кассу и отправить отчёт</span></button>
-  <div class="status-banner" id="checkResult"></div>
+  <div class="status-banner" role="status" id="checkResult"></div>
 </section>
 
-<script>
-const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
+<footer class="dock">
+  <button class="primary-btn" data-tab="pay" disabled id="submitPayBtn" type="button"><span id="btnPayText">Провести оплату</span>{{arrow}}</button>
+  <button class="primary-btn" data-tab="rc" disabled hidden id="submitRcBtn" type="button"><span id="btnRcText">Записать расход в ДДС</span>{{arrow}}</button>
+  <button class="primary-btn" data-tab="check" disabled hidden id="submitCheckBtn" type="button"><span id="btnCheckText">Сверить кассу и отправить отчёт</span>{{arrow}}</button>
+  {{nav}}
+</footer>
 
+<dialog id="keypad" aria-labelledby="padTitle">
+  <div class="sheet-hd">
+    <h3 id="padTitle"></h3>
+    <button class="icon-btn close" type="button">{{close}}</button>
+  </div>
+  <output id="padValue"></output>
+  <div class="pad">
+    <button>1</button><button>2</button><button>3</button>
+    <button>4</button><button>5</button><button>6</button>
+    <button>7</button><button>8</button><button>9</button>
+    <button>00</button><button>0</button><button id="erase">{{back}}</button>
+  </div>
+  <button class="submit-btn" id="applyAmount"></button>
+</dialog>
+
+<dialog id="review" aria-labelledby="reviewTitle">
+  <div class="sheet-hd">
+    <h3 id="reviewTitle"></h3>
+    <button class="icon-btn close" type="button">{{close}}</button>
+  </div>
+  <div id="reviewInfo"></div>
+  <button class="submit-btn" id="confirmPayment"></button>
+</dialog>
+
+<script>
+{{controls}}
 const urlParams = new URLSearchParams(window.location.search);
 const forcedLoc = urlParams.get("loc") || "";
 const initTab = urlParams.get("tab") || "pay";
 
 const I18N = {
   ru: {
-    title: "Касса и Платежи",
-    tasks: "Задачи",
-    tabPay: "💳 Оплата",
-    tabRc: "💸 Расход",
-    tabCheck: "📊 Сверка",
-    lblStudent: "1. Ученик (Alfa CRM)",
+    title: "Касса",
+    tabPay: "Оплата",
+    tabRc: "Расход",
+    tabCheck: "Сверка",
+    lblStudent: "Ученик (Alfa CRM)",
     studentPh: "Имя, фамилия или CRM ID...",
     searching: "Поиск...",
     noStudents: "Клиенты не найдены",
-    lblAmount: "2. Сумма (AMD)",
-    lblMethod: "3. Способ оплаты",
-    mCash: "Наличные (n)",
-    mTerm: "Терминал (b.n)",
-    mCard: "Перевод на карту (c)",
-    lblTransferDate: "4. Дата перевода на карту",
+    lblAmount: "Сумма (AMD)",
+    lblMethod: "Способ оплаты",
+    mCash: "Наличные",
+    mTerm: "Терминал",
+    mCard: "Перевод",
+    lblTransferDate: "Дата перевода на карту",
     transferDateHint: "Эта дата запишется в ДДС, AlfaCRM и уведомление о переводе.",
-    lblTransferSource: "5. Откуда был перевод",
+    lblTransferSource: "Откуда был перевод",
     chipSrcOther: "Другое...",
     srcCustomPh: "Укажите банк или сервис...",
     enterSourceErr: "Выберите или укажите, откуда был перевод",
@@ -532,6 +272,8 @@ const I18N = {
     chipYesterday: "Вчера",
     enterDateErr: "Выберите дату перевода на карту",
     btnPay: "Провести оплату",
+    review: "Проверьте платёж", keypad: "Клавиатура", done: "Готово",
+    erase: "Стереть цифру", clear: "Очистить", actual: "Факт", ledger: "По ДДС",
     paying: "Проводим в CRM и ДДС...",
     lblLastPay: "Последний платёж",
     btnUndo: "Отменить последний платёж",
@@ -544,7 +286,6 @@ const I18N = {
     lblDdsCur: "Текущее сальдо по ДДС",
     btnLoadDds: "Узнать",
     lblCheckAmount: "Фактическая сумма в кассе (AMD)",
-    checkPh: "Введите сумму в кассе...",
     btnCheck: "Сверить кассу и отправить отчёт",
     checking: "Сверяем с таблицей ДДС...",
     prefWarn: "У ученика нет префикса филиала — при оплате автоматически добавится",
@@ -552,25 +293,36 @@ const I18N = {
     enterAmountErr: "Введите корректную сумму",
     enterReasonErr: "Укажите причину расхода",
     unregErr: "Сначала зарегистрируйте имя в боте командой /start",
+    undoConfirm: "Отменить этот платёж в Alfa CRM и ДДС?",
+    undoConfirmTitle: "Подтвердите отмену",
+    undoCancel: "Оставить",
+    undoOk: "Отменить",
+    sheetPartial: "Платёж записан в Alfa CRM, но запись в ДДС не подтверждена. Проверьте таблицу вручную.",
+    expenseUnknown: "Не удалось подтвердить запись. Проверьте ДДС перед повтором.",
+    ddsUpdated: "Обновлено",
+    checkMatch: "Суммы совпадают!",
+    checkDiff: "Расхождение",
+    searchError: "Не удалось выполнить поиск. Попробуйте ещё раз.",
+    errorShort: "Ошибка",
+    requestError: "Операция не подтверждена. Проверьте статус перед повтором.",
   },
   hy: {
-    title: "Դրամարկղ և Վճարումներ",
-    tasks: "Առաջադրանքներ",
-    tabPay: "💳 Վճարում",
-    tabRc: "💸 Ծախս",
-    tabCheck: "📊 Ստուգում",
-    lblStudent: "1. Աշակերտ (Alfa CRM)",
+    title: "Դրամարկղ",
+    tabPay: "Վճարում",
+    tabRc: "Ծախս",
+    tabCheck: "Ստուգում",
+    lblStudent: "Աշակերտ (Alfa CRM)",
     studentPh: "Անուն, ազգանուն կամ CRM ID...",
     searching: "Որոնում...",
     noStudents: "Աշակերտներ չեն գտնվել",
-    lblAmount: "2. Գումար (AMD)",
-    lblMethod: "3. Վճարման եղանակ",
-    mCash: "Կանխիկ (n)",
-    mTerm: "Տերմինալ (b.n)",
-    mCard: "Քարտային փոխանցում (c)",
-    lblTransferDate: "4. Փոխանցման ամսաթիվ",
+    lblAmount: "Գումար (AMD)",
+    lblMethod: "Վճարման եղանակ",
+    mCash: "Կանխիկ",
+    mTerm: "Տերմինալ",
+    mCard: "Փոխանցում",
+    lblTransferDate: "Փոխանցման ամսաթիվ",
     transferDateHint: "Այս ամսաթիվը կգրանցվի ԴԴՍ-ում, AlfaCRM-ում և փոխանցման ծանուցման մեջ։",
-    lblTransferSource: "5. Որտեղից է կատարվել փոխանցումը",
+    lblTransferSource: "Որտեղից է կատարվել փոխանցումը",
     chipSrcOther: "Այլ...",
     srcCustomPh: "Նշեք բանկը կամ համակարգը...",
     enterSourceErr: "Ընտրեք կամ գրեք՝ որտեղից է կատարվել փոխանցումը",
@@ -578,6 +330,8 @@ const I18N = {
     chipYesterday: "Երեկ",
     enterDateErr: "Ընտրեք փոխանցման ամսաթիվը",
     btnPay: "Գրանցել վճարումը",
+    review: "Ստուգեք վճարումը", keypad: "Ստեղնաշար", done: "Պատրաստ է",
+    erase: "Ջնջել թվանշանը", clear: "Մաքրել", actual: "Փաստացի", ledger: "Ըստ ԴԴՍ-ի",
     paying: "Գրանցվում է CRM և ԴԴՍ...",
     lblLastPay: "Վերջին վճարումը",
     btnUndo: "Չեղարկել վերջին վճարումը",
@@ -590,7 +344,6 @@ const I18N = {
     lblDdsCur: "ԴԴՍ ընթացիկ մնացորդ",
     btnLoadDds: "Ցույց տալ",
     lblCheckAmount: "Փաստացի գումարը դրամարկղում (AMD)",
-    checkPh: "Մուտքագրեք գումարը...",
     btnCheck: "Ստուգել դրամարկղը և ուղարկել",
     checking: "Ստուգվում է ԴԴՍ-ի հետ...",
     prefWarn: "Աշակերտը չունի մասնաճյուղի պրեֆիքս — վճարելիս ավտոմատ կավելացվի",
@@ -598,6 +351,18 @@ const I18N = {
     enterAmountErr: "Մուտքագրեք ճիշտ գումար",
     enterReasonErr: "Նշեք ծախսի պատճառը",
     unregErr: "Նախ գրանցեք ձեր անունը բոտում՝ /start հրամանով",
+    undoConfirm: "Չեղարկե՞լ այս վճարումը Alfa CRM-ում և ԴԴՍ-ում։",
+    undoConfirmTitle: "Հաստատեք չեղարկումը",
+    undoCancel: "Թողնել",
+    undoOk: "Չեղարկել",
+    sheetPartial: "Վճարումը գրանցվել է Alfa CRM-ում, սակայն ԴԴՍ գրառումը չի հաստատվել։ Ձեռքով ստուգեք աղյուսակը։",
+    expenseUnknown: "Գրառումը չհաստատվեց։ Կրկնելուց առաջ ստուգեք ԴԴՍ-ն։",
+    ddsUpdated: "Թարմացվել է",
+    checkMatch: "Գումարները համընկնում են։",
+    checkDiff: "Տարբերություն",
+    searchError: "Որոնումը չհաջողվեց։ Փորձեք կրկին։",
+    errorShort: "Սխալ",
+    requestError: "Գործողությունը չհաստատվեց։ Կրկնելուց առաջ ստուգեք դրա կարգավիճակը։",
   }
 };
 
@@ -616,6 +381,11 @@ let state = {
   transferSourceCustom: false,
   lastPayment: null,
 };
+let searchSequence = 0;
+let expenseRequest = (() => {
+  try { return JSON.parse(sessionStorage.getItem("kassaExpenseRequest") || "null") || { id: null, fingerprint: "" }; }
+  catch (e) { return { id: null, fingerprint: "" }; }
+})();
 
 function t(k) { return (I18N[state.lang] || I18N.ru)[k] || k; }
 
@@ -659,13 +429,26 @@ async function apiFetch(path, opts = {}) {
   );
   const res = await fetch(path, Object.assign({}, opts, { headers }));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || "Ошибка запроса");
+  if (!res.ok) {
+    let message = data.detail || t("searchError");
+    if (message === "Unauthorized") message = state.lang === "hy" ? "Բացեք հավելվածը Telegram բոտի կոճակից։" : "Откройте приложение через кнопку в Telegram-боте.";
+    else if (state.lang === "hy") {
+      if (message.includes("Нет доступа")) message = "Դուք մուտք չունեք այս մասնաճյուղ։";
+      else if (message.includes("Сначала зарегистрируйте")) message = "Նախ գրանցվեք բոտում՝ /start հրամանով։";
+      else message = t("requestError");
+    }
+    throw new Error(message);
+  }
   return data;
 }
 
 function applyLang() {
   document.getElementById("pageTitle").textContent = t("title");
-  document.getElementById("toTasksText").textContent = t("tasks");
+  localizeShell(state.lang, state.locCode);
+  document.getElementById("erase").setAttribute("aria-label", t("erase"));
+  document.getElementById("clearStudentBtn").setAttribute("aria-label", t("clear"));
+  document.querySelectorAll(".key-open").forEach(btn => btn.setAttribute("aria-label", t("keypad")));
+  document.getElementById("applyAmount").textContent = t("done");
   document.getElementById("tabPay").textContent = t("tabPay");
   document.getElementById("tabRc").textContent = t("tabRc");
   document.getElementById("tabCheck").textContent = t("tabCheck");
@@ -693,12 +476,13 @@ function applyLang() {
   document.getElementById("lblDdsCur").textContent = t("lblDdsCur");
   document.getElementById("btnLoadDds").textContent = t("btnLoadDds");
   document.getElementById("lblCheckAmount").textContent = t("lblCheckAmount");
-  document.getElementById("checkAmount").placeholder = t("checkPh");
+
   document.getElementById("btnCheckText").textContent = t("btnCheck");
 }
 
 function switchTab(tab) {
   state.tab = tab;
+  document.querySelectorAll(".primary-btn").forEach(b => b.hidden = b.dataset.tab !== tab);
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === tab));
   document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === `panel-${tab}`));
 }
@@ -707,10 +491,11 @@ function renderLastPayment() {
   const box = document.getElementById("lastPayBox");
   const info = document.getElementById("lastPayInfo");
   if (state.lastPayment && state.lastPayment.pay_id) {
-    box.style.display = "block";
+    box.hidden = false;
+    box.open = false;
     info.textContent = `${state.lastPayment.name} · ${fmtAmd(state.lastPayment.amount)}`;
   } else {
-    box.style.display = "none";
+    box.hidden = true;
   }
 }
 
@@ -718,18 +503,20 @@ function renderCandidates() {
   const box = document.getElementById("studentResults");
   const notice = document.getElementById("prefNotice");
 
+  studentInput.closest(".inp-wrap").hidden = Boolean(state.selectedStudent);
   if (state.selectedStudent) {
     const c = state.selectedStudent;
     const tagCls = c.has_prefix ? "ok" : "warn";
     const tagTxt = c.has_prefix ? `✓ ${state.crmPrefix}` : `+ ${state.crmPrefix}`;
     box.innerHTML = `
-      <div class="c-item sel" data-id="${c.id}">
+      <button type="button" class="c-item sel" data-id="${c.id}" title="${t("clear")}">
         <div class="c-main">
-          <div class="c-name">✅ ${escapeHtml(c.name)}</div>
+          <div class="c-name">${escapeHtml(c.name)}</div>
           <div class="c-sub">ID: ${c.id}${c.phones ? " · " + escapeHtml(c.phones) : ""}</div>
         </div>
         <span class="c-tag ${tagCls}">${escapeHtml(tagTxt)}</span>
-      </div>`;
+        {{close}}
+      </button>`;
     if (!c.has_prefix) {
       notice.textContent = `⚠️ ${t("prefWarn")} «${state.crmPrefix} |»`;
       notice.classList.add("show");
@@ -747,7 +534,7 @@ function renderCandidates() {
 
   box.innerHTML = state.candidates.map(c => {
     const tagCls = c.has_prefix ? "ok" : "warn";
-    const tagTxt = c.has_prefix ? `✓ ${state.crmPrefix}` : `без ${state.crmPrefix}`;
+    const tagTxt = c.has_prefix ? `✓ ${state.crmPrefix}` : `+ ${state.crmPrefix}`;
     return `
       <button class="c-item" type="button" data-id="${c.id}">
         <div class="c-main">
@@ -773,12 +560,15 @@ async function initKassa() {
     state.lastPayment = data.last_payment || null;
 
     applyLang();
-    document.getElementById("locPill").textContent = "📍 " + state.locName;
-    document.getElementById("execPill").textContent = "👤 " + state.executorName;
-    document.getElementById("toTasksLink").href = `/webapp/tasks?loc=${encodeURIComponent(state.locCode)}`;
+    document.getElementById("locPill").textContent = state.locName;
+    document.getElementById("execPill").textContent = state.executorName;
+    document.querySelectorAll(".primary-btn").forEach(b => b.disabled = false);
+    syncAmount(document.getElementById("payAmount"));
     renderLastPayment();
   } catch (e) {
-    showToast(e.message);
+    showBanner(state.tab + "Result", false, escapeHtml(e.message || t("requestError")));
+  } finally {
+    document.body.classList.remove("loading");
   }
 }
 
@@ -799,7 +589,10 @@ studentInput.addEventListener("input", () => {
   const q = studentInput.value.trim();
   clearBtn.classList.toggle("show", q.length > 0);
   state.selectedStudent = null;
+  state.candidates = [];
+  renderCandidates();
   clearTimeout(searchTimer);
+  const seq = ++searchSequence;
   if (q.length < 2) {
     state.candidates = [];
     document.getElementById("searchStatus").textContent = "";
@@ -810,14 +603,13 @@ studentInput.addEventListener("input", () => {
   searchTimer = setTimeout(async () => {
     try {
       const data = await apiFetch(`/api/webapp/kassa/customers?q=${encodeURIComponent(q)}&loc=${encodeURIComponent(state.locCode)}`);
+      if (seq !== searchSequence || q !== studentInput.value.trim()) return;
       state.candidates = data.customers || [];
       document.getElementById("searchStatus").textContent = state.candidates.length ? `(${state.candidates.length})` : t("noStudents");
-      if (state.candidates.length === 1) {
-        state.selectedStudent = state.candidates[0];
-      }
       renderCandidates();
     } catch (e) {
-      document.getElementById("searchStatus").textContent = "";
+      if (seq !== searchSequence) return;
+      document.getElementById("searchStatus").textContent = t("searchError");
     }
   }, 320);
 });
@@ -825,6 +617,7 @@ studentInput.addEventListener("input", () => {
 clearBtn.addEventListener("click", () => {
   haptic("light");
   studentInput.value = "";
+  searchSequence += 1;
   clearBtn.classList.remove("show");
   state.selectedStudent = null;
   state.candidates = [];
@@ -836,11 +629,17 @@ clearBtn.addEventListener("click", () => {
 document.getElementById("studentResults").addEventListener("click", (e) => {
   const item = e.target.closest(".c-item");
   if (!item) return;
+  if (item.classList.contains("sel")) {
+    clearBtn.click();
+    return;
+  }
   const id = Number(item.dataset.id);
   const found = state.candidates.find(x => x.id === id);
   if (found) {
     haptic("light");
     state.selectedStudent = found;
+    document.getElementById("searchStatus").textContent = "";
+    studentInput.blur();
     renderCandidates();
   }
 });
@@ -854,7 +653,7 @@ function wireChips(containerId, inputId) {
     if (!chip) return;
     haptic("light");
     inp.value = chip.dataset.v;
-    cont.querySelectorAll(".chip").forEach(c => c.classList.toggle("active", c === chip));
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
   });
   inp.addEventListener("input", () => {
     cont.querySelectorAll(".chip").forEach(c => c.classList.toggle("active", c.dataset.v === inp.value));
@@ -862,6 +661,77 @@ function wireChips(containerId, inputId) {
 }
 wireChips("payChips", "payAmount");
 wireChips("rcChips", "rcAmount");
+
+// The keypad stages edits locally. Closing it leaves the original field untouched.
+const keypad = document.getElementById("keypad");
+const padValue = document.getElementById("padValue");
+let padInput, digits;
+document.querySelectorAll("dialog .close").forEach(btn => {
+  btn.onclick = () => btn.closest("dialog").close();
+});
+document.querySelectorAll(".key-open").forEach(btn => {
+  btn.onclick = () => {
+    padInput = document.getElementById(btn.dataset.input);
+    digits = /^\d+$/.test(padInput.value) ? padInput.value : "";
+    document.getElementById("padTitle").textContent = padInput.labels[0].textContent;
+    padValue.textContent = fmtAmd(digits);
+    keypad.showModal();
+  };
+});
+keypad.querySelector(".pad").onclick = e => {
+  const key = e.target.closest("button");
+  if (!key) return;
+  haptic("light");
+  if (key.id === "erase") digits = digits.slice(0, -1);
+  else if (digits.length + key.textContent.length <= 10) digits = (digits + key.textContent).replace(/^0+(?=\d)/,"");
+  padValue.textContent = fmtAmd(digits);
+};
+document.getElementById("applyAmount").onclick = () => {
+  padInput.value = digits;
+  padInput.dispatchEvent(new Event("input", {bubbles: true}));
+  keypad.close();
+};
+
+function syncAmount(input) {
+  input.closest(".feature").classList.toggle("long", input.value.length > 6);
+  const formatted = input.nextElementSibling;
+  input.classList.toggle("has-value", !!input.value);
+  formatted.textContent = input.value ? Number(input.value).toLocaleString("ru-RU", {maximumFractionDigits: 12}) : "";
+  if (input.id !== "payAmount" || document.getElementById("submitPayBtn").disabled) return;
+  const amount = Number(input.value);
+  document.getElementById("btnPayText").textContent = amount > 0 && Number.isInteger(amount)
+    ? `${t("btnPay")} · ${fmtAmd(amount)}` : t("btnPay");
+}
+document.querySelectorAll(".money input").forEach(input => {
+  input.insertAdjacentHTML("afterend", '<span class="formatted" aria-hidden="true"></span>');
+  input.addEventListener("input", () => syncAmount(input));
+});
+
+function reviewPayment(payload) {
+  const dialog = document.getElementById("review");
+  const method = t({n:"mCash","b.n":"mTerm",c:"mCard"}[payload.method]);
+  document.getElementById("reviewTitle").textContent = t("review");
+  const info = document.getElementById("reviewInfo");
+  info.replaceChildren();
+  const lines = [state.locName, `${state.selectedStudent.name} · ID ${payload.customer_id}`,
+    fmtAmd(payload.amount), method, payload.payment_date, payload.transfer_source];
+  if (payload.apply_prefix) lines.push(`${t("prefWarn")} «${state.crmPrefix} |»`);
+  lines.forEach((text, i) => {
+    if (!text) return;
+    const row = document.createElement(i === 2 ? "strong" : i === 1 ? "b" : "span");
+    row.textContent = text;
+    info.append(row);
+  });
+  const confirm = document.getElementById("confirmPayment");
+  confirm.textContent = t("btnPay");
+  if (!dialog.showModal) return window.confirm([t("review"), ...lines].filter(Boolean).join("\n"));
+  dialog.returnValue = "";
+  confirm.onclick = () => dialog.close("pay");
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "pay"), {once:true});
+  });
+}
 
 // Date helpers for card transfer
 function isoDateOffset(daysOffset = 0) {
@@ -942,6 +812,7 @@ function showBanner(id, ok, html) {
   const el = document.getElementById(id);
   el.className = "status-banner show " + (ok ? "ok" : "err");
   el.innerHTML = html;
+  el.scrollIntoView({block: "nearest"});
 }
 
 // Submit Payment
@@ -972,6 +843,7 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
     payload.transfer_source = tSrc;
   }
 
+  if (!await reviewPayment(payload)) return;
   const btn = document.getElementById("submitPayBtn");
   btn.disabled = true;
   document.getElementById("btnPayText").textContent = t("paying");
@@ -980,12 +852,13 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify(payload)
     });
-    haptic("success");
+    haptic(data.sheet_ok ? "success" : "error");
     state.lastPayment = data.last_payment || null;
     renderLastPayment();
     const datePart = data.payment_date ? ` · 📅 ${escapeHtml(data.payment_date)}` : "";
     const srcPart = data.transfer_source ? ` · 🏦 ${escapeHtml(data.transfer_source)}` : "";
-    showBanner("payResult", true, `✅ <b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)}${datePart}${srcPart})`);
+    const receipt = `<b>${escapeHtml(data.customer_name)}</b> · <b>${fmtAmd(amount)}</b> (${escapeHtml(data.method_label)}${datePart}${srcPart})`;
+    showBanner("payResult", data.sheet_ok, receipt + (data.sheet_ok ? " · Alfa CRM ✓ · " + (state.lang === "hy" ? "ԴԴՍ" : "ДДС") + " ✓" : "<br>" + escapeHtml(t("sheetPartial"))));
     document.getElementById("payAmount").value = "";
     document.querySelectorAll("#payChips .chip").forEach(c => c.classList.remove("active"));
   } catch (e) {
@@ -993,12 +866,24 @@ document.getElementById("submitPayBtn").addEventListener("click", async () => {
     showBanner("payResult", false, `❌ ${escapeHtml(e.message)}`);
   } finally {
     btn.disabled = false;
-    document.getElementById("btnPayText").textContent = t("btnPay");
+    syncAmount(document.getElementById("payAmount"));
   }
 });
 
 // Undo last payment
 document.getElementById("undoPayBtn").addEventListener("click", async () => {
+  const paymentSummary = state.lastPayment ? `${state.lastPayment.name} · ${fmtAmd(state.lastPayment.amount)}\n\n` : "";
+  const confirmText = paymentSummary + t("undoConfirm");
+  let confirmed = false;
+  if (tg?.isVersionAtLeast("6.2") && tg.showPopup) {
+    confirmed = await new Promise(resolve => tg.showPopup({
+      title: t("undoConfirmTitle"), message: confirmText,
+      buttons: [{ id: "cancel", type: "cancel", text: t("undoCancel") }, { id: "undo", type: "destructive", text: t("undoOk") }]
+    }, id => resolve(id === "undo")));
+  } else {
+    confirmed = window.confirm(confirmText);
+  }
+  if (!confirmed) return;
   const btn = document.getElementById("undoPayBtn");
   btn.disabled = true;
   document.getElementById("btnUndoText").textContent = t("undoing");
@@ -1026,18 +911,26 @@ document.getElementById("submitRcBtn").addEventListener("click", async () => {
   if (!reason) { haptic("error"); showToast(t("enterReasonErr")); return; }
 
   const btn = document.getElementById("submitRcBtn");
+  const fingerprint = `${amount}|${reason}|${state.locCode}`;
+  if (expenseRequest.fingerprint !== fingerprint || !expenseRequest.id) {
+    expenseRequest = { id: (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(36).slice(2)}`), fingerprint };
+    sessionStorage.setItem("kassaExpenseRequest", JSON.stringify(expenseRequest));
+  }
   btn.disabled = true;
   document.getElementById("btnRcText").textContent = t("savingRc");
   try {
     const data = await apiFetch("/api/webapp/kassa/expense", {
       method: "POST",
-      body: JSON.stringify({ amount, reason, location: state.locCode })
+      body: JSON.stringify({ amount, reason, location: state.locCode, request_id: expenseRequest.id })
     });
     haptic("success");
-    showBanner("rcResult", true, `💸 <b>${fmtAmd(amount)}</b> — ${escapeHtml(reason)}`);
+    showBanner("rcResult", true, `<b>${fmtAmd(amount)}</b> — ${escapeHtml(reason)}`);
     document.getElementById("rcAmount").value = "";
+    syncAmount(document.getElementById("rcAmount"));
     document.getElementById("rcReason").value = "";
     document.querySelectorAll("#rcChips .chip").forEach(c => c.classList.remove("active"));
+    expenseRequest = { id: null, fingerprint: "" };
+    sessionStorage.removeItem("kassaExpenseRequest");
   } catch (e) {
     haptic("error");
     showBanner("rcResult", false, `❌ ${escapeHtml(e.message)}`);
@@ -1055,8 +948,9 @@ document.getElementById("loadDdsBtn").addEventListener("click", async () => {
   try {
     const data = await apiFetch(`/api/webapp/kassa/dds?loc=${encodeURIComponent(state.locCode)}`);
     el.textContent = fmtAmd(data.dds_balance);
+    document.getElementById("ddsUpdatedAt").textContent = `${t("ddsUpdated")}: ${new Date().toLocaleTimeString(state.lang === "hy" ? "hy-AM" : "ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
   } catch (e) {
-    el.textContent = "Ошибка";
+    el.textContent = t("errorShort");
     showToast(e.message);
   }
 });
@@ -1077,12 +971,13 @@ document.getElementById("submitCheckBtn").addEventListener("click", async () => 
       body: JSON.stringify({ amount, location: state.locCode })
     });
     document.getElementById("ddsVal").textContent = fmtAmd(data.dds_balance);
+    document.getElementById("ddsUpdatedAt").textContent = `${t("ddsUpdated")}: ${new Date().toLocaleTimeString(state.lang === "hy" ? "hy-AM" : "ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
     if (data.match) {
       haptic("success");
-      showBanner("checkResult", true, `✅ <b>Суммы совпадают!</b><br>По ДДС: <b>${fmtAmd(data.dds_balance)}</b> · Факт: <b>${fmtAmd(data.actual_amount)}</b>`);
+      showBanner("checkResult", true, `<b>${escapeHtml(t("checkMatch"))}</b><br>${t("ledger")}: <b>${fmtAmd(data.dds_balance)}</b> · ${t("actual")}: <b>${fmtAmd(data.actual_amount)}</b>`);
     } else {
       haptic("error");
-      showBanner("checkResult", false, `❌ <b>Расхождение: ${escapeHtml(data.diff_str)} AMD</b><br>По ДДС: <b>${fmtAmd(data.dds_balance)}</b> · Факт: <b>${fmtAmd(data.actual_amount)}</b>`);
+      showBanner("checkResult", false, `❌ <b>${escapeHtml(t("checkDiff"))}: ${escapeHtml(data.diff_str)} AMD</b><br>${t("ledger")}: <b>${fmtAmd(data.dds_balance)}</b> · ${t("actual")}: <b>${fmtAmd(data.actual_amount)}</b>`);
     }
   } catch (e) {
     haptic("error");
@@ -1093,8 +988,9 @@ document.getElementById("submitCheckBtn").addEventListener("click", async () => 
   }
 });
 
+applyLang();
 initKassa();
 </script>
 </body>
 </html>
-"""
+""")
