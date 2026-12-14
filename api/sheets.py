@@ -57,7 +57,7 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
             
         cash_income = amount if method_raw == 'n' else ""
         cashless_income = amount if method_raw in ('b.n', 'c') else ""
-        entry_name = f"{student_name} (Перевод на карту)" if method_raw == 'c' else student_name
+        transfer_note = "Перевод на карту" if method_raw == 'c' else ""
         
         # Format:
         # A: ""
@@ -70,13 +70,14 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
         # H: Сальдо (empty, usually auto-calculated)
         # I: Cashless Income (Безналичные)
         # J: Cashless Expense (empty)
+        # L: Note ("Перевод на карту" for card transfers)
         
         row_data_ag = [
             "",               # A
             month,            # B
             date_str,         # C
             "Приход",         # D
-            entry_name,       # E
+            student_name,     # E
             cash_income,      # F
             "",               # G
         ]
@@ -93,8 +94,8 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
         next_row = last_row_with_data + 1
         
         if cashless_income != "":
-            # Update columns A:G and column I concurrently without touching formulas in column H
-            await asyncio.gather(
+            # Update columns A:G, column I (and L for card transfers) concurrently without touching formulas in column H
+            updates = [
                 worksheet.update(
                     values=[row_data_ag],
                     range_name=f"A{next_row}:G{next_row}",
@@ -104,8 +105,17 @@ async def append_payment_to_sheet(date_str: str, student_name: str, amount: int,
                     values=[[cashless_income]],
                     range_name=f"I{next_row}:I{next_row}",
                     value_input_option='USER_ENTERED'
+                ),
+            ]
+            if transfer_note:
+                updates.append(
+                    worksheet.update(
+                        values=[[transfer_note]],
+                        range_name=f"L{next_row}:L{next_row}",
+                        value_input_option='USER_ENTERED'
+                    )
                 )
-            )
+            await asyncio.gather(*updates)
         else:
             # Update columns A through G
             await worksheet.update(
