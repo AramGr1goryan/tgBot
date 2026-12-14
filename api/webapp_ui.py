@@ -72,7 +72,13 @@ _STYLE = r"""
   }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent }
   [hidden] { display:none !important }
-  html { background:var(--bg); scroll-padding-block:12px calc(var(--footer) + 16px) }
+  html {
+    background:var(--bg);
+    scroll-padding-block:12px calc(var(--footer) + 16px);
+    -webkit-text-size-adjust:100%;
+    text-size-adjust:100%;
+    touch-action:pan-x pan-y;
+  }
   body {
     margin:auto; max-width:600px; color:var(--text);
     padding:calc(10px + var(--tg-content-safe-area-inset-top, 0px)) var(--pad) calc(var(--footer) + 18px);
@@ -80,12 +86,14 @@ _STYLE = r"""
     letter-spacing:-.015em; font-variant-numeric:tabular-nums;
   }
   button,input,select,textarea { min-width:0; font:inherit; color:inherit; letter-spacing:inherit; background:none; border:0 }
+  /* Keep form controls at least 16px to avoid focus zoom in mobile WebViews. */
+  input,textarea,select { font-size:16px }
   button,a,summary,select { cursor:pointer; touch-action:manipulation }
   button,a { padding:0; display:flex; align-items:center; justify-content:center; gap:7px; font-weight:600; text-decoration:none; transition:transform .14s,background-color .15s }
   button:active:not(:disabled),a:active { transform:scale(.97) }
   button:disabled { opacity:.58; cursor:default }
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px }
-  input,textarea { display:block; width:100%; padding:14px; border-radius:16px; border:1px solid var(--line); font-size:16px; background:var(--card) }
+  input,textarea { display:block; width:100%; padding:14px; border-radius:16px; border:1px solid var(--line); background:var(--card) }
   ::placeholder { color:var(--hint); opacity:.9 }
   .ico { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none }
   .top,.title,.sheet-hd { display:flex; align-items:center; justify-content:space-between; gap:10px }
@@ -97,7 +105,7 @@ _STYLE = r"""
   #execPill { color:var(--hint); margin-left:auto; max-width:36%; font-weight:500 }
   .icon-btn { width:42px; height:42px; flex:none; border-radius:50%; background:var(--card); border:1px solid var(--line) }
   .theme { position:relative; display:grid; place-items:center; color:var(--accent) }
-  .theme select { position:absolute; inset:0; opacity:0; width:100%; height:100%; font-size:16px }
+  .theme select { position:absolute; inset:0; opacity:0; width:100%; height:100% }
   .theme:focus-within { outline:2px solid var(--accent) }
   .theme use[href="#i-auto"] { fill:currentColor; fill-rule:evenodd }
   .title { margin:0 0 10px; min-height:62px }
